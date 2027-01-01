@@ -20,6 +20,11 @@ made-up = []
 [dependencies]
 sekisho = { path = ".." }
 windows-core = "0.62.2" # named by the macro that windows uses
+# For the locked pictures only.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"] }
+ring = "0.17.14"
+zeroize = "1"
 
 [dependencies.windows-sys]
 version = "0.61.2"

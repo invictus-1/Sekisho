@@ -4,7 +4,7 @@
 //! the person. It never goes online and keeps two small text files.
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
-#[allow(dead_code)] mod access; #[allow(dead_code)] mod cam; #[allow(dead_code)] mod hand; #[cfg(any(test, feature = "made-up"))] mod made; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; mod page; mod store; mod theme; mod who;
+#[allow(dead_code)] mod access; #[allow(dead_code)] mod cam; #[allow(dead_code)] mod hand; #[cfg(any(test, feature = "made-up"))] mod made; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; mod page; #[allow(dead_code)] mod seal; mod store; mod stream; mod theme; mod who;
 use cam::Cam; use gfx::{Canvas, R}; use page::{Act, Item, Menu, Mode, Page, View}; use sekisho::win::{pipe, record, service, setup, wide}; use std::{cell::RefCell, ptr::{null, null_mut}, sync::{atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}, Mutex}, time::{Duration, Instant}}; use store::Look;
 use windows_sys::Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{Com::CoInitializeEx, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*, Time::*}, UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}};
 
