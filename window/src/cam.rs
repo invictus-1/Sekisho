@@ -27,7 +27,7 @@ impl To {
     fn real(&self) -> Result<PathBuf> { if self.key.is_none() { return Ok(self.path.clone()); } Ok(self.path.with_file_name(seal::name().map_err(|_| Error::from(E_FAIL))?)) }
     fn front(&self) -> Front { Front { name: self.path.file_name().unwrap_or_default().to_string_lossy().into(), at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()), ..Front::default() } }
 }
-enum Order { Photo { to: To, png: bool }, Record { to: To, sound: bool }, Burst { to: To, n: u32, png: bool }, Lapse { to: To, every: Duration }, /** No value: by itself. */ Set(Kind, Option<i32>), Stop, End }
+enum Order { Photo { to: To, png: bool, /** Only the sheet of paper in it, made straight. */ sheet: bool }, Record { to: To, sound: bool }, Burst { to: To, n: u32, png: bool }, Lapse { to: To, every: Duration }, /** No value: by itself. */ Set(Kind, Option<i32>), Stop, End }
 pub struct Cam { told: Arc<Mutex<Told>>, tx: Sender<Order> }
 impl Cam {
     /// Calls with every new picture, and when something else is new.
@@ -37,7 +37,8 @@ impl Cam {
         Cam { told, tx }
     }
     pub fn told(&self) -> Told { lock(&self.told).clone() }
-    pub fn photo(&self, to: impl Into<To>, png: bool) { let _ = self.tx.send(Order::Photo { to: to.into(), png }); }
+    pub fn photo(&self, to: impl Into<To>, png: bool) { let _ = self.tx.send(Order::Photo { to: to.into(), png, sheet: false }); }
+    pub fn sheet(&self, to: impl Into<To>, png: bool) { let _ = self.tx.send(Order::Photo { to: to.into(), png, sheet: true }); }
     pub fn record(&self, to: impl Into<To>, sound: bool) { let _ = self.tx.send(Order::Record { to: to.into(), sound }); }
     /// So many pictures, as fast as they come, into a folder of their own.
     pub fn burst(&self, to: impl Into<To>, n: u32, png: bool) { self.anew(); let _ = self.tx.send(Order::Burst { to: to.into(), n, png }); }
@@ -197,8 +198,8 @@ unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn
     let (w, h, hd, full) = shape(&r, native.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_MJPG)?;
     { let mut o = lock(told); o.names = names; o.name = name; o.sizes = sizes; o.size = size; o.knobs = hand.knobs(); }
     let (mut zoom, mut burst, mut lapse): (i32, Option<Burst>, Option<(Duration, Instant)>) = (100, None, None);
-    let (mut rec, mut photos, mut n): (Option<Rec>, Vec<(To, bool)>, u32) = (None, vec![], 0); let (done, saved) = channel::<Saved>();
-    let mut asleep_kept = false; let card = Card::ready();
+    let (mut rec, mut photos, mut n): (Option<Rec>, Vec<(To, bool, bool)>, u32) = (None, vec![], 0); let (done, saved) = channel::<Saved>();
+    let mut asleep_kept = false; let mut looked = Instant::now(); let card = Card::ready();
     let over = loop {
         let (mut f, mut ts, mut s) = (0, 0, None); if let Err(e) = r.ReadSample(VIDEO, 0, None, Some(&mut f), Some(&mut ts), Some(&mut s)) { break Err(e); } if f & 3 != 0 { break Err(HRESULT(0xc00d3ea2u32 as i32).into()); }
         let mut new = false;
@@ -208,7 +209,11 @@ unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn
                 if burst.as_mut().is_some_and(|b| b.frame(&f)) { if let Some(b) = burst.take() { let mut o = lock(told); o.taken = b.n; o.since = None; b.finish(&done); } } else if let Some(b) = &burst { lock(told).taken = b.n; }
                 let now = Instant::now(); let due = match &mut lapse { None => true, Some((every, next)) => now >= *next && { while *next <= now { *next += *every; } true } };
                 if let Some(r) = rec.as_mut().filter(|_| due) { let e = if lapse.is_some() { r.still(&f) } else { r.frame(&f, ts) }; if lapse.is_some() { lock(told).taken = r.n; } if let Err(e) = e { lock(told).fault = Some(why_not(&e)); if let Some(r) = rec.take() { finish(r, &done); } lapse = None; lock(told).since = None; } }
-                for (to, png) in photos.drain(..) { let (f, done) = (f.clone(), done.clone()); std::thread::spawn(move || { let _ = done.send(save(&f, &to, png, "").map(|_| to.path).map_err(|e| why_not(&e))); }); } lock(told).frame = Some(f); new = true; }
+                for (to, png, sheet) in photos.drain(..) { let (f, done) = (f.clone(), done.clone()); std::thread::spawn(move || {
+                    // Without a sheet all of it is saved: whoever pressed the button wanted something.
+                    let one = if sheet { crate::paper::find(&f).and_then(|q| crate::paper::straight(&f, &q)) } else { None }; let r = save(one.as_ref().unwrap_or(&f), &to, png, "").map(|_| to.path).map_err(|e| why_not(&e)); let ok = r.is_ok(); let _ = done.send(r);
+                    if sheet && one.is_none() && ok { let _ = done.send(Err(tr("There was no sheet to be seen, so the whole picture is saved."))); }
+                }); } lock(told).frame = Some(f); new = true; }
         }
         let mut sets: Vec<(Kind, Option<i32>)> = vec![];
         loop { match rx.try_recv() {
@@ -216,7 +221,7 @@ unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn
             Ok(Order::Set(k, v)) => { sets.retain(|s| s.0 != k); sets.push((k, v)); }
             Ok(Order::Burst { to, n, png }) => if rec.is_none() && burst.is_none() && n > 0 { let mut o = lock(told); o.fault = None; o.taken = 0; o.since = Some(Instant::now()); burst = Some(Burst { to, png, left: n, n: 0, going: Arc::default(), all: vec![] }); },
             Ok(Order::Lapse { to, every }) => if rec.is_none() && burst.is_none() { match Rec::start(&to, w, h, 30, hd, full, false, card.get()) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = false; o.taken = 0; o.fault = None; lapse = Some((every.max(Duration::from_millis(50)), r.t0)); rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
-            Ok(Order::Photo { to, png }) => { lock(told).fault = None; photos.push((to, png)); }
+            Ok(Order::Photo { to, png, sheet }) => { lock(told).fault = None; photos.push((to, png, sheet)); }
             Ok(Order::Record { to, sound }) => if rec.is_none() && burst.is_none() { match Rec::start(&to, w, h, size.fps, hd, full, sound, card.get()) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = sound; o.fault = None; rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
             Ok(Order::Stop) => { lapse = None; lock(told).since = None; if let Some(r) = rec.take() { finish(r, &done); } if let Some(b) = burst.take() { b.finish(&done); } }
             Ok(Order::End) | Err(TryRecvError::Disconnected) => { if let Some(r) = rec.take() { finish(r, &done); } if let Some(b) = burst.take() { b.finish(&done); } drop(done); for s in saved.iter() { keep_saved(s, &mut n, told); } return Ok(()); }
@@ -228,12 +233,18 @@ unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn
             if let Ok((n, a)) = hand.get(k) { let mut o = lock(told); if !o.owed.iter().any(|w| w.0 == k) { o.owed.push((k, n, a)); } }
             if hand.set(k, v.unwrap_or(was.now), v.is_none()).is_err() { if let (Ok((n, a)), Some(o)) = (hand.get(k), lock(told).knobs.iter_mut().find(|o| o.kind == k)) { (o.now, o.auto) = (n, a); } } new = true;
         }
+        // The end of a video needs room too. Without it nobody could open what there is so far.
+        if rec.is_some() && looked.elapsed() > Duration::from_secs(2) { looked = Instant::now(); if rec.as_ref().is_some_and(|r| room(&r.part) < LEAST) { if let Some(r) = rec.take() { finish(r, &done); } lapse = None; let mut o = lock(told); o.since = None; o.fault = Some(tr("The drive is nearly full, so the recording ended. What there was is saved.")); new = true; } }
         if rec.is_some() != asleep_kept { asleep_kept = rec.is_some(); awake(asleep_kept); }
         while let Ok(s) = saved.try_recv() { keep_saved(s, &mut n, told); new = true; } if new { call(); }
     };
     // The gate closed in the middle of it, or the camera was pulled out: what there is so far is kept.
     if let Some(r) = rec.take() { finish(r, &done); } if let Some(b) = burst.take() { b.finish(&done); } drop(done); for s in saved.iter() { keep_saved(s, &mut n, told); } over
 }
+/// So much stays free on the drive.
+const LEAST: u64 = 300_000_000;
+/// How much is free where this file lies. Where nobody can say it, there is room.
+fn room(f: &Path) -> u64 { let d = HSTRING::from(f.parent().unwrap_or(f).as_os_str()); let mut n = 0; if unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&d, Some(&mut n), None, None) }.is_ok() { n } else { u64::MAX } }
 fn keep_saved(s: Saved, n: &mut u32, told: &Mutex<Told>) { let mut o = lock(told); match s { Ok(p) => { *n += 1; o.saved = Some((*n, p)); } Err(e) => { o.fault.get_or_insert(e); } } }
 /// Writing the end takes a moment, and the live picture shouldn't stand still for it.
 fn finish(r: Rec, done: &Sender<Saved>) { let done = done.clone(); std::thread::spawn(move || { let _ = done.send(r.end().map_err(|e| why_not(&e))); }); }

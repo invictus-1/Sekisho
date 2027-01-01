@@ -19,7 +19,7 @@ pub struct Pics {
     /** Of the video: whether it plays, where it is, how long it is, and whether there is a picture of it. */ pub film: Option<(bool, f64, f64, bool)>,
 }
 impl Pics {
-    /// Nothing that was open stays in memory.
+    /// Lets go of everything that was open.
     pub fn shut(&mut self) { self.leave(); self.stage = if matches!(self.stage, Stage::New | Stage::Broken(_)) { self.stage.clone() } else { Stage::Shut }; self.forget(); self.list.clear(); self.rest.clear(); self.dirs = Folders::default(); self.known = false; self.here = TOP; self.holds.clear(); self.form = None; self.small.clear(); self.big = None; self.view = None; self.film = None; self.bad = 0; self.busy = false; self.note.clear(); }
     pub fn forget(&mut self) { self.typed = Default::default(); self.bare = false; }
     /// Nothing is chosen any more.

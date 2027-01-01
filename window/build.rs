@@ -10,7 +10,11 @@ fn main() {
     for a in ["/MANIFEST:EMBED".to_string(), "/MANIFESTUAC:NO".into(), format!("/MANIFESTINPUT:{dir}\\window.manifest"),
         // DLLs come from System32 only, never from beside the program.
         "/DEPENDENTLOADFLAG:0x800".into()] { println!("cargo:rustc-link-arg-bins={a}"); }
+    // That flag doesn't reach what those load themselves, and the setup lies in a folder where anybody may put a file. So these wait
+    // until they are needed, and by then `main` has told Windows to look in System32 only.
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") { println!("cargo:rustc-link-arg-bins=delayimp.lib"); println!("cargo:rustc-link-arg-bins=/IGNORE:4199"); for d in LATER { println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{d}.dll"); } }
 }
+const LATER: [&str; 18] = ["mf", "mfplat", "mfreadwrite", "mfsensorgroup", "mfplay", "evr", "d3d11", "dxgi", "dwrite", "d2d1", "dwmapi", "wtsapi32", "version", "uiautomationcore", "windowscodecs", "propsys", "userenv", "winmm"];
 /// Every text of `lang/*.json`: the keys in order, and each language's texts in the same order. An empty one is missing.
 fn words() {
     println!("cargo:rerun-if-changed=lang");

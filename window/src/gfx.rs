@@ -161,6 +161,8 @@ impl Canvas {
         }
     }
     pub fn set_scale(&mut self, s: f32) { if s != self.scale { self.scale = s; self.forget(); } }
+    /// The words that were drawn, such as a recovery key, are let go of.
+    pub fn unsay(&mut self) { self.said.clear(); }
     fn forget(&mut self) { self.icons.clear(); self.said.clear(); self.shapes.clear(); self.curves.clear(); self.weight = 0; }
     pub fn ch(&self) -> &'static Char { &CHAR }
     pub fn resize(&mut self, w: i32, h: i32) {

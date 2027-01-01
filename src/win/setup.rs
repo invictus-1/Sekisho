@@ -61,6 +61,6 @@ pub fn uninstall() -> Result<(), Vec<String>> {
     let left = record::give_back(); if !left.is_empty() { return Err(left); }
     if !service::leave() { return Err(vec!["Windows keeps the service in its list.".into()]); }
     record::forget();
-    if let (Some(dir), Some(exe)) = (folder(), exe()) { for f in [dir.join(BACK_NAME), exe] { vacate(&f); } let _ = fs::remove_dir(&dir); }
+    if let (Some(dir), Some(exe)) = (folder(), exe()) { for f in [dir.join(BACK_NAME), exe.with_extension("new"), exe.with_extension("old"), exe] { vacate(&f); } let _ = fs::remove_dir(&dir); }
     Ok(())
 }

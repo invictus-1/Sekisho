@@ -24,7 +24,9 @@ fn ids(class: &str, unplugged_too: bool) -> Vec<String> {
 }
 /// Whether the device says of itself that it can do this, switched on or not.
 fn can(id: &str, what: &GUID) -> bool { let (w, mut n) = (wide(id), 0); unsafe { CM_Get_Device_Interface_List_SizeW(&mut n, what, w.as_ptr(), CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES) == CR_SUCCESS && n > 1 } }
-fn find(id: &str, flags: u32) -> Option<u32> { let (w, mut d) = (wide(id), 0); (unsafe { CM_Locate_DevNodeW(&mut d, w.as_ptr(), flags) } == CR_SUCCESS).then_some(d) }
+/// The device, or why not.
+fn seek(id: &str, flags: u32) -> Result<u32, u32> { let (w, mut d) = (wide(id), 0); match unsafe { CM_Locate_DevNodeW(&mut d, w.as_ptr(), flags) } { CR_SUCCESS => Ok(d), e => Err(e) } }
+fn find(id: &str, flags: u32) -> Option<u32> { seek(id, flags).ok() }
 fn id_of(d: u32) -> Option<String> { let mut b = [0u16; 201]; (unsafe { CM_Get_Device_IDW(d, b.as_mut_ptr(), b.len() as u32, 0) } == CR_SUCCESS).then(|| text(&b)) }
 fn records(id: &str) -> bool { let i = id.to_ascii_uppercase(); i.starts_with(r"SWD\MMDEVAPI\{0.0.1.") }
 
@@ -42,6 +44,9 @@ fn microphone(end: &str, speakers: &[String]) -> String {
     match whole { Some(w) if !speakers.iter().any(|s| s.eq_ignore_ascii_case(&w)) => w, _ => end.into() }
 }
 
+/// Only the microphone's own part of something that also plays. Whether Windows refuses while somebody listens there isn't
+/// certain, so the sound always stops first for these.
+pub fn part(id: &str) -> bool { records(id) }
 /// All that are plugged in now.
 pub fn here(k: Kind) -> Vec<String> {
     let mut v: Vec<String> = match k {
@@ -62,11 +67,13 @@ pub fn off(id: &str) -> bool { if let Some(d) = find(id, CM_LOCATE_DEVNODE_NORMA
 /// True when nothing of ours is left on it.
 pub fn on(id: &str) -> bool {
     if let Some(d) = find(id, CM_LOCATE_DEVNODE_NORMAL) { unsafe { CM_Enable_DevNode(d, 0); } return stands(id) != Stands::Off && !marked(d); }
-    let Some(d) = find(id, CM_LOCATE_DEVNODE_PHANTOM) else { return true };        // Windows has forgotten it altogether
-    if marked(d) { let f = flags(d) & !(CONFIGFLAG_DISABLED as u32); unsafe { CM_Set_DevNode_Registry_PropertyW(d, CM_DRP_CONFIGFLAGS, &f as *const u32 as _, 4, 0); } }
+    // Forgotten altogether, or never a device. Any other answer means: not back yet, so its note stays.
+    let d = match seek(id, CM_LOCATE_DEVNODE_PHANTOM) { Ok(d) => d, Err(e) => return matches!(e, CR_NO_SUCH_DEVNODE | CR_INVALID_DEVICE_ID) };
+    if marked(d) { let Some(f) = flags(d) else { return false }; let f = f & !(CONFIGFLAG_DISABLED as u32); unsafe { CM_Set_DevNode_Registry_PropertyW(d, CM_DRP_CONFIGFLAGS, &f as *const u32 as _, 4, 0); } }
     !marked(d)
 }
 /// After a refusal Windows notes "off" for the next start, and that note may stand in the way of the next try.
 pub fn unmark(id: &str) { if let Some(d) = find(id, CM_LOCATE_DEVNODE_NORMAL) { if marked(d) { unsafe { CM_Enable_DevNode(d, 0); } } } }
-fn flags(d: u32) -> u32 { let (mut f, mut t, mut n) = (0u32, 0, 4); let r = unsafe { CM_Get_DevNode_Registry_PropertyW(d, CM_DRP_CONFIGFLAGS, &mut t, &mut f as *mut u32 as _, &mut n, 0) }; if r == CR_SUCCESS && t == REG_DWORD { f } else { 0 } }
-fn marked(d: u32) -> bool { flags(d) & CONFIGFLAG_DISABLED as u32 != 0 }
+/// Nothing when Windows couldn't say.
+fn flags(d: u32) -> Option<u32> { let (mut f, mut t, mut n) = (0u32, 0, 4); let r = unsafe { CM_Get_DevNode_Registry_PropertyW(d, CM_DRP_CONFIGFLAGS, &mut t, &mut f as *mut u32 as _, &mut n, 0) }; match r { CR_SUCCESS if t == REG_DWORD => Some(f), CR_NO_SUCH_VALUE => Some(0), _ => None } }
+fn marked(d: u32) -> bool { flags(d).is_none_or(|f| f & CONFIGFLAG_DISABLED as u32 != 0) }

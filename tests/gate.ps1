@@ -68,6 +68,16 @@ Stop-Service Audiosrv -Force; $s = (& $q pause) + (& $q back); Check 'sound some
 Stop-Service SekishoGate; & $q pause | Out-Null; $was = -not (Sound); $t = cmd /c '"C:\Program Files\Sekisho\Give everything back.cmd" quiet'; Check 'the way back by hand brings the sound too' ($was -and (Sound) -and (Note) -eq 0) "$t"
 & $G install | Out-Null; Stop-Service SekishoGate; & $q pause | Out-Null; $was = -not (Sound); $said = & $G uninstall 2>&1; Check 'taking it away brings the sound too' ($was -and (Sound) -and -not (Test-Path 'HKLM:\SOFTWARE\Sekisho')) "$said"
 
+# A headset: speaker and microphone on one device. Only the microphone's part may go off, and the sound always stops for it.
+function Mic { Get-PnpDevice -InstanceId 'SWD\MMDEVAPI\{0.0.1.00000000}.{5B0F6A52-7D1E-4C39-9A44-0C2B8F6E1D78}' -EA 0 }; function Whole { Get-PnpDevice -InstanceId 'SWD\SEKISHO\HEADSET0' -EA 0 }; function Ran { (Get-Process -Id (Get-CimInstance Win32_Service -Filter "Name='Audiosrv'").ProcessId -EA 0).StartTime }
+function Head($what) { $script:head = Start-Process $probe "$what 300" -PassThru -NoNewWindow -RedirectStandardOutput "$C\head.txt"; $null = Until 20 { (Get-Content "$C\head.txt" -EA 0) -contains 'ready' } }
+& $G install | Out-Null; $t = Ran; Head headset; Check 'the microphone of a headset goes off' (Until 10 { (Mic).Problem -eq 'CM_PROB_DISABLED' }) ((Get-Content "$C\head.txt") -join ' | '); $null = Until 10 { (Sound) -and (Note) -eq 0 }
+Check 'its speaker stays on' ((Whole).Status -eq 'OK' -and (Get-PnpDevice -InstanceId 'SWD\MMDEVAPI\{0.0.0.00000000}.{5B0F6A52-7D1E-4C39-9A44-0C2B8F6E1D79}' -EA 0).Problem -ne 'CM_PROB_DISABLED'); Check 'the sound stopped for it, though nobody was listed' ((Sound) -and (Ran) -ne $t) "$t, $(Ran)"
+$s = (& $G open microphone 1) -join ' '; Check 'opened, it is on' ((Mic).Problem -ne 'CM_PROB_DISABLED' -and $s -match 'microphone open') $s; $t = Ran; Start-Sleep 1; $s = (& $G close) -join ' '; Check 'closed, it is off, and the sound stopped again' ((Mic).Problem -eq 'CM_PROB_DISABLED' -and (Until 5 { Sound }) -and (Ran) -ne $t -and (Note) -eq 0) $s
+$t = Ran; Start-Sleep 5; Check 'then the sound is left alone' ((Ran) -eq $t); $null = & $G uninstall; Check 'the headset is on again' ((Mic).Problem -ne 'CM_PROB_DISABLED'); Stop-Process -Id $script:head.Id -Force; $null = Until 10 { -not (Whole).Present }
+# A microphone alone goes off as a whole device, and nobody hears a gap. Its speaker is still known to Windows, so first that is forgotten.
+pnputil /remove-device 'SWD\MMDEVAPI\{0.0.0.00000000}.{5B0F6A52-7D1E-4C39-9A44-0C2B8F6E1D79}' | Out-Null; & $G install | Out-Null; $t = Ran; Head microphone; Check 'a microphone alone goes off as a whole' (Until 10 { (Whole).Problem -eq 'CM_PROB_DISABLED' }) "$((Whole).Problem), $((Mic).Problem)"; Check 'without stopping the sound' ((Ran) -eq $t); $null = & $G uninstall; Check 'and comes back' ((Whole).Status -eq 'OK'); Stop-Process -Id $script:head.Id -Force
+
 # Unplugged while it is switched off
 & $G install | Out-Null; $was = Off; Unplug; $gone = -not (Dev); $said = & $G uninstall 2>&1; $m = Plug; $null = Until 10 { Dev }
 Check 'a camera unplugged while off comes back on' ($was -and $gone -and -not (Off) -and (Until 5 { Sees })) "was off: $was, was gone: $gone, $said"

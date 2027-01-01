@@ -7,7 +7,7 @@ use crate::{seal::{self, Front, Public, Sealed, Secret}, words::tr}; use std::{c
 pub const FILE: &str = "folders.locked";
 /// The one that holds everything.
 pub const TOP: u32 = 0;
-const DEEP: usize = 20;
+const DEEP: usize = 20; const MANY: usize = 20_000;
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Folders { /** In which one it lies, and its name. */ all: BTreeMap<u32, (u32, String)>, /** By the file's own name. Of files that are gone too: one that comes back from the bin lies where it was. */ of: HashMap<String, u32> }
 impl Folders {
@@ -16,7 +16,7 @@ impl Folders {
     }
     fn from(t: &str) -> Option<Folders> {
         let mut o = Folders::default(); let mut l = t.lines(); if l.next()? != "folders=1" { return None; }
-        for l in l { let (k, v) = l.split_once('=')?; let (id, v) = v.split_once(' ')?; let id = id.parse().ok()?; match k { "folder" => { let (up, name) = v.split_once(' ')?; if id != TOP { o.all.insert(id, (up.parse().ok()?, name.into())); } } "in" => { o.of.insert(v.into(), id); } _ => {} } }
+        for l in l { let (k, v) = l.split_once('=')?; let (id, v) = v.split_once(' ')?; let id = id.parse().ok()?; match k { "folder" => { let (up, name) = v.split_once(' ')?; if id == u32::MAX || o.all.len() >= MANY { return None; } if id != TOP { o.all.insert(id, (up.parse().ok()?, name.into())); } } "in" => { o.of.insert(v.into(), id); } _ => {} } }
         // One that lies nowhere, or in itself, comes to the top.
         for id in o.all.keys().copied().collect::<Vec<_>>() { let (mut at, mut n) = (id, 0); while at != TOP && n <= DEEP * 2 { at = o.all.get(&at).map_or(u32::MAX, |f| f.0); if at == u32::MAX { break; } n += 1; } if at != TOP { o.all.get_mut(&id)?.0 = TOP; } } Some(o)
     }
@@ -24,7 +24,7 @@ impl Folders {
     /// Beside it first, then in its place: whoever pulls the plug has the old list or the new one.
     pub fn write(&self, d: &Path, to: &Public) -> Result<(), String> {
         let part = d.join(format!("unfinished {}", seal::name()?)); let r = (|| { let mut s = Sealed::new(&part, to)?; s.write_all(self.text().as_bytes()).and_then(|_| s.finish(&Front::default())).map_err(|e| e.to_string())?; drop(s); fs::rename(&part, d.join(FILE)).map_err(|e| e.to_string()) })();
-        r.map_err(|_| { crate::problems::note(crate::problem_list::Problem::Folders, crate::problems::Detail::None); let _ = fs::remove_file(&part); tr("The folders couldn't be saved. Is the drive full?").into() })
+        r.map_err(|_| { let _ = fs::remove_file(&part); tr("The folders couldn't be saved. Is the drive full?").into() })
     }
     pub fn of(&self, file: &str) -> u32 { self.of.get(file).copied().filter(|i| self.all.contains_key(i)).unwrap_or(TOP) }
     pub fn name(&self, id: u32) -> &str { self.all.get(&id).map_or(tr("Pictures"), |f| &f.1) }
@@ -42,7 +42,7 @@ impl Folders {
         let n: String = name.trim().chars().filter(|c| !c.is_control()).collect(); if n.is_empty() { return Err(tr("It needs a name.").into()); } if n.chars().count() > 80 { return Err(tr("That name is too long.").into()); }
         if self.all.iter().any(|f| *f.0 != me && f.1.0 == up && f.1.1.to_lowercase() == n.to_lowercase()) { return Err(tr("There is one with this name already.").into()); } Ok(n)
     }
-    pub fn add(&mut self, up: u32, name: &str) -> Result<u32, String> { let n = self.good(name, up, TOP)?; if self.way(up).len() > DEEP { return Err(tr("That is too deep.").into()); } let id = self.all.keys().last().map_or(1, |i| i + 1); self.all.insert(id, (up, n)); Ok(id) }
+    pub fn add(&mut self, up: u32, name: &str) -> Result<u32, String> { let n = self.good(name, up, TOP)?; if self.way(up).len() > DEEP { return Err(tr("That is too deep.").into()); } let id = self.all.keys().last().map_or(1, |i| i + 1); if id == u32::MAX || self.all.len() >= MANY { return Err(tr("There are too many folders.").into()); } self.all.insert(id, (up, n)); Ok(id) }
     pub fn call(&mut self, id: u32, name: &str) -> Result<(), String> { let n = self.good(name, self.up(id), id)?; if let Some(f) = self.all.get_mut(&id) { f.1 = n; } Ok(()) }
     /// Files and folders go into another one. What has the same name there gets a number.
     pub fn put(&mut self, files: impl IntoIterator<Item = String>, ids: &HashSet<u32>, to: u32) -> Result<(), String> {
@@ -69,7 +69,7 @@ mod tests {
         let mut m = Folders::default(); let a = m.add(TOP, "A").unwrap(); let b = m.add(a, "B").unwrap(); let c = m.add(b, "b").unwrap(); let e = m.add(a, "c").unwrap(); m.put(["1".to_string()], &HashSet::new(), b).unwrap(); m.put(["2".to_string()], &HashSet::new(), c).unwrap(); let mut n = m.clone(); n.melt(&HashSet::from([b]), a).unwrap(); assert_eq!((n.of("1"), n.of("2"), n.up(c), n.name(c), n.there(b)), (a, c, a, "b", false)); m.melt(&HashSet::from([a]), TOP).unwrap(); assert_eq!((m.up(b), m.up(e), m.of("1"), m.there(a)), (TOP, TOP, b, false)); m.melt(&HashSet::from([b, e]), TOP).unwrap(); assert_eq!((m.of("1"), m.of("2"), m.under(TOP)), (TOP, c, vec![c]));
         let mut at = TOP; for n in 0..DEEP { at = f.add(at, &n.to_string()).unwrap(); } assert!(f.add(at, "x").is_err() && f.put([], &HashSet::from([c]), at).is_err());
         // In a circle, or nowhere: they come to the top. Rubbish is refused.
-        let f = Folders::from("folders=1\nfolder=1 2 a\nfolder=2 1 b\nfolder=3 9 c\nin=3 x\n").unwrap(); assert!(f.way(1).len() < 4 && f.way(2).len() < 4 && f.up(3) == TOP && f.tree().len() == 4); assert!(Folders::from("x").is_none() && Folders::from("folders=1\nfolder=x").is_none());
+        let f = Folders::from("folders=1\nfolder=1 2 a\nfolder=2 1 b\nfolder=3 9 c\nin=3 x\n").unwrap(); assert!(f.way(1).len() < 4 && f.way(2).len() < 4 && f.up(3) == TOP && f.tree().len() == 4); assert!(Folders::from("folders=1\nfolder=4294967295 0 a\n").is_none() && Folders::from("x").is_none() && Folders::from("folders=1\nfolder=x").is_none());
     }
     #[test] fn on_the_drive() {
         let d = seal::tests::dir("folders"); let s = Secret::new().unwrap(); assert_eq!(Folders::read(&d, &s).unwrap(), Folders::default()); let mut f = Folders::default(); let a = f.add(TOP, "nobody reads this").unwrap(); f.put((0..3000).map(|i| format!("{i:024}.sekisho")), &HashSet::new(), a).unwrap(); f.write(&d, &s.public()).unwrap(); f.write(&d, &s.public()).unwrap(); assert_eq!(Folders::read(&d, &s).unwrap(), f);

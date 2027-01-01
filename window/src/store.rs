@@ -24,7 +24,7 @@ impl Set {
             "language" => o.lang = Lang::from_tag(v),
             "strict" => o.strict = v == "1",
             "times" => for (t, n) in o.times.iter_mut().zip(v.split(',')) { if let Some(n) = n.parse().ok().filter(|n| TIMES.contains(n)) { *t = n; } },
-            "known" if !v.is_empty() && o.known.len() < 500 && !o.knows(v) => o.known.push(v.into()),
+            "known" if v.contains('\\') && o.known.len() < 500 && !o.knows(v) => o.known.push(v.into()),
             "png" => o.png = v == "1", "grid" => o.grid = v == "1", "mirror" => o.mirror = v != "0", "sound" => o.sound = v != "0", "camera" => o.camera = v.into(),
             "locked" => o.locked = v != "0",
             "timer" => if let Some(n) = v.parse().ok().filter(|n| TIMERS.contains(n)) { o.timer = n; },
@@ -43,7 +43,8 @@ impl Set {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Use { pub path: String, pub name: String, pub camera: bool, pub microphone: bool, pub from: u64, pub to: Option<u64> }
 impl Use {
-    fn write(&self) -> Option<String> { let c = |s: &str| s.replace(['\t', '\r', '\n'], " "); Some(format!("{}\t{}\t{}{}\t{}\t{}\n", self.from, self.to?, if self.camera { "c" } else { "" }, if self.microphone { "m" } else { "" }, c(&self.name), c(&self.path))) }
+    /// One that is still there ends now, as far as the file knows: if Sekisho is ended by force, it was there at least.
+    fn write(&self) -> Option<String> { let c = |s: &str| s.replace(['\t', '\r', '\n'], " "); Some(format!("{}\t{}\t{}{}\t{}\t{}\n", self.from, self.to.unwrap_or(self.from), if self.camera { "c" } else { "" }, if self.microphone { "m" } else { "" }, c(&self.name), c(&self.path))) }
     fn read(l: &str) -> Option<Use> { let v: Vec<&str> = l.split('\t').collect(); let [from, to, what, name, path] = v[..] else { return None }; Some(Use { path: path.into(), name: name.into(), camera: what.contains('c'), microphone: what.contains('m'), from: from.parse().ok()?, to: Some(to.parse().ok()?) }) }
 }
 /// One that is there at this moment.
@@ -90,6 +91,6 @@ mod tests {
         let s = Set { look: Look::Light, lang: Some(Lang::Ko), strict: true, times: [5, 720, 60], known: vec![r"C:\Program Files\A b\c=d.exe".into()], png: true, timer: 10, grid: true, mirror: false, sound: false, camera: "A = b".into(), size: Size { w: 1920, h: 1080, fps: 30 }, burst: 50, every: 60, locked: false, owed: vec![("Cam | 2".into(), vec![(hand::Kind::Shutter, -6, true)])] }; assert_eq!(Set::read(&s.write()), s); assert_eq!(Set::read("rubbish\nlook=\ntimes=7,x\nknown=\ntimer=7\nsize=1,x\n"), Set::default());
         assert!(s.knows(r"c:\program files\a B\C=D.EXE"));
         let u = Use { path: r"C:\x.exe".into(), name: "An\te\nx".into(), camera: true, microphone: false, from: 5, to: Some(9) }; assert_eq!(uses(&lines(std::slice::from_ref(&u)))[0], Use { name: "An e x".into(), ..u.clone() });
-        assert!(lines(&[Use { to: None, ..u.clone() }]).is_empty()); assert!(uses("1\t2\n\nx\ty\tc\ta\tb").is_empty()); assert_eq!(uses(&lines(&vec![u; 450])).len(), 400);
+        assert_eq!(uses(&lines(&[Use { to: None, ..u.clone() }]))[0].to, Some(5), "written down as soon as it begins"); assert!(uses("1\t2\n\nx\ty\tc\ta\tb").is_empty()); assert_eq!(uses(&lines(&vec![u; 450])).len(), 400);
     }
 }

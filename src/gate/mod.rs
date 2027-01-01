@@ -62,15 +62,16 @@ impl Quarrel {
         self.tries.push((id.into(), now)); true
     }
     /// Whether something is waiting for its next try.
-    pub fn busy(&self) -> bool { !self.tries.is_empty() }
+    pub fn busy(&self, now: u64) -> bool { self.tries.iter().any(|(_, t)| now.saturating_sub(*t) < 60_000) }
 }
 
-/// Cutting off a listener silences the whole PC for a moment. When even that didn't help, it waits longer before it does it again.
+/// Cutting off a listener silences the whole PC for a moment. When even that didn't help, or somebody makes it necessary
+/// again and again, it waits longer before it does it again.
 #[derive(Default)]
-pub struct Calm { failed: u32, after: u64 }
+pub struct Calm { failed: u32, after: u64, well: Vec<u64>, /** Something went off without the sound having stopped, though it should have. */ pub owes: bool }
 impl Calm {
     pub fn may(&self, now: u64) -> bool { now >= self.after }
-    pub fn went(&mut self, well: bool, now: u64) { if well { *self = Calm::default(); } else { self.failed += 1; self.after = now + match self.failed { 1 => 30_000, 2 => 300_000, _ => 1_800_000 }; } }
+    pub fn went(&mut self, well: bool, now: u64) { if well { self.failed = 0; self.owes = false; self.well.retain(|t| now.saturating_sub(*t) < 600_000); self.well.push(now); if self.well.len() > 3 { self.after = now + 300_000; } } else { self.failed += 1; self.after = now + match self.failed { 1 => 30_000, 2 => 300_000, _ => 1_800_000 }; } }
 }
 
 /// What happened at the gate, for the history.
@@ -134,7 +135,7 @@ mod tests {
     }
     #[test] fn no_endless_quarrel() {
         let mut q = Quarrel::default(); let mut n = 0;
-        for t in (0..60_000).step_by(100) { if q.may("a", t) { n += 1; } } assert_eq!(n, 5); assert!(q.may("b", 100)); assert!(q.busy());
+        for t in (0..60_000).step_by(100) { if q.may("a", t) { n += 1; } } assert_eq!(n, 5); assert!(q.may("b", 100)); assert!(q.busy(60_050) && !q.busy(130_000));
         assert!(q.may("a", 200_000)); assert!(!q.may("a", 200_100));
     }
     #[test] fn history_reads_what_it_wrote() {
@@ -143,7 +144,9 @@ mod tests {
     }
     #[test] fn silence_stays_rare() {
         let (mut c, mut n) = (Calm::default(), 0); for t in (0..3_600_000).step_by(3_000) { if c.may(t) { n += 1; c.went(false, t); } } assert_eq!(n, 4);
-        c.went(true, 3_600_000); assert!(c.may(3_600_000));
+        c.owes = true; c.went(false, 3_599_000); assert!(c.owes); let mut c = Calm::default(); c.owes = true; c.went(true, 3_600_000); assert!(c.may(3_600_000) && !c.owes);
+        // Somebody who switches it on again all the time: three times at once, then mostly every five minutes.
+        let (mut c, mut n) = (Calm::default(), 0); for t in (0..3_600_000).step_by(12_000) { if c.may(t) { n += 1; c.went(true, t); } } assert!((10..=30).contains(&n), "{n}");
     }
     #[test] fn what_others_switched_off_stays_off() {
         for open in [false, true] { for s in [Stands::Off, Stands::Away] { assert_eq!(step(open, s, false), Step::Nothing); } }

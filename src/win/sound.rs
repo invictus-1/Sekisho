@@ -13,11 +13,15 @@ const USES: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessM
 struct Key(HKEY);
 impl Drop for Key { fn drop(&mut self) { unsafe { RegCloseKey(self.0); } } }
 fn key(under: HKEY, name: &str) -> Option<Key> { let (w, mut h) = (wide(name), null_mut()); (unsafe { RegOpenKeyExW(under, w.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut h) } == ERROR_SUCCESS).then(|| Key(h)) }
-fn inside(k: HKEY) -> Vec<String> { let mut v = vec![]; for i in 0..10_000 { let (mut b, mut n) = ([0u16; 256], 256); match unsafe { RegEnumKeyExW(k, i, b.as_mut_ptr(), &mut n, null(), null_mut(), null_mut(), null_mut()) } { ERROR_SUCCESS => v.push(super::text(&b)), ERROR_MORE_DATA => {} _ => break } } v }
+fn inside(k: HKEY, most: u32) -> Vec<String> { let mut v = vec![]; for i in 0..most { let (mut b, mut n) = ([0u16; 256], 256); match unsafe { RegEnumKeyExW(k, i, b.as_mut_ptr(), &mut n, null(), null_mut(), null_mut(), null_mut()) } { ERROR_SUCCESS => v.push(super::text(&b)), ERROR_MORE_DATA => {} _ => break } } v }
 fn time(k: &Key, name: &str) -> Option<u64> { let (w, mut t, mut n) = (wide(name), 0u64, 8); (unsafe { RegGetValueW(k.0, null(), w.as_ptr(), RRF_RT_REG_QWORD, null_mut(), &mut t as *mut u64 as _, &mut n) } == ERROR_SUCCESS).then_some(t) }
-fn using(k: &Key, deeper: u8) -> bool { (time(k, "LastUsedTimeStart").is_some_and(|t| t != 0) && time(k, "LastUsedTimeStop") == Some(0)) || (deeper > 0 && inside(k.0).iter().filter_map(|n| key(k.0, n)).any(|k| using(&k, deeper - 1))) }
+/// Everybody may write into their own part of this list. Somebody who fills it up must not keep the microphone on: after so
+/// many entries or so long it counts as "somebody listens".
+struct Look { left: u32, end: Instant }
+impl Look { fn enough(&mut self) -> bool { self.left = self.left.saturating_sub(1); self.left == 0 || Instant::now() >= self.end } }
+fn using(k: &Key, deeper: u8, l: &mut Look) -> bool { l.enough() || (time(k, "LastUsedTimeStart").is_some_and(|t| t != 0) && time(k, "LastUsedTimeStop") == Some(0)) || (deeper > 0 && inside(k.0, l.left + 1).iter().any(|n| l.enough() || key(k.0, n).is_some_and(|k| using(&k, deeper - 1, l)))) }
 /// Whether Windows notes, for anybody signed in, that a program uses a microphone now. Only a hint: after a refusal the sound is stopped anyway.
-pub fn listened() -> bool { key(HKEY_LOCAL_MACHINE, USES).is_some_and(|k| using(&k, 2)) || inside(HKEY_USERS).iter().filter_map(|u| key(HKEY_USERS, &format!(r"{u}\{USES}"))).any(|k| using(&k, 2)) }
+pub fn listened() -> bool { let mut l = Look { left: 4_000, end: Instant::now() + Duration::from_millis(300) }; key(HKEY_LOCAL_MACHINE, USES).is_some_and(|k| using(&k, 2, &mut l)) || inside(HKEY_USERS, 1_000).iter().filter_map(|u| key(HKEY_USERS, &format!(r"{u}\{USES}"))).any(|k| using(&k, 2, &mut l)) }
 
 /// The services that hang on the sound and run now, in the order they have to stop.
 fn hanging() -> Option<Vec<String>> { unsafe {

@@ -10,12 +10,12 @@
 //! 12 random bytes, 65536 bytes sealed with AES-256-GCM, and 16 that prove nobody changed them. The first slot says what it is, how long
 //! it is, and holds a small picture of it. Each slot is bound to its place. The key comes from both keys (ECDH on P-256, HKDF-SHA-256).
 //! Version 1 stays readable for good: `an_old_one_still_opens`.
-use argon2::{Algorithm, Argon2, Params, Version}; use p256::{elliptic_curve::{point::AffineCoordinates, sec1::ToEncodedPoint}, PublicKey, SecretKey}; use ring::{aead::*, hkdf, hmac, rand::{SecureRandom, SystemRandom}};
+use argon2::{Algorithm, Argon2, Block, Params, Version}; use p256::{elliptic_curve::{point::AffineCoordinates, sec1::ToEncodedPoint}, PublicKey, SecretKey}; use ring::{aead::*, hkdf, hmac, rand::{SecureRandom, SystemRandom}};
 use crate::{fill, words::{key, tr}}; use std::{fs::{File, OpenOptions}, io::{self, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}}; use zeroize::Zeroizing;
 
 const MARK: &[u8; 8] = b"SEKISHO\x01"; const HEAD: u64 = 64; const PIECE: usize = 65_536; const SLOT: u64 = (12 + PIECE + 16) as u64;
 /// How the files end, and what the sealed key is called.
-pub const EXT: &str = "sekisho"; pub const KEY: &str = "key.txt";
+pub const EXT: &str = "sekisho"; pub const KEY: &str = "key.txt"; const ASIDE: &str = "key, other";
 /// It has to stand up to somebody who has the files and all the time in the world.
 pub const SHORTEST: usize = 10;
 pub type Res<T> = Result<T, String>;
@@ -54,7 +54,9 @@ impl Wrap {
     fn stretch(secret: &str, salt: &[u8], c: [u32; 3]) -> Res<Zeroizing<[u8; 32]>> {
         // A file can claim anything. More than this would only serve to stop the PC.
         if c[0] > 1 << 20 || c[1] > 16 || c[2] > 4 { return Err(tr(DAMAGED).into()); }
-        let mut o = Zeroizing::new([0; 32]); Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(c[0], c[1], c[2], Some(32)).map_err(|_| tr(DAMAGED))?).hash_password_into(secret.as_bytes(), salt, &mut o[..]).map_err(|_| tr("There is not enough memory free to open them."))?; Ok(o)
+        // Asked for first: left to itself it would end the program when there isn't enough.
+        let p = Params::new(c[0], c[1], c[2], Some(32)).map_err(|_| tr(DAMAGED))?; let none = || tr("There is not enough memory free to open them."); let mut room: Vec<Block> = vec![]; room.try_reserve_exact(p.block_count()).map_err(|_| none())?; room.resize(p.block_count(), Block::default());
+        let mut o = Zeroizing::new([0; 32]); Argon2::new(Algorithm::Argon2id, Version::V0x13, p).hash_password_into_with_memory(secret.as_bytes(), salt, &mut o[..], &mut room).map_err(|_| none())?; Ok(o)
     }
     fn new(what: &str, word: &str, s: &Secret) -> Res<Wrap> {
         let (salt, nonce) = (random()?, random()?); let k = aead(&*Wrap::stretch(word, &salt, COST)?); let mut b = Zeroizing::new(s.0.to_vec()); let t = k.seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(what), &mut b).map_err(|_| tr("The key couldn't be sealed."))?;
@@ -100,11 +102,17 @@ impl Keep {
     }
     /// The copies that this word opens; of those, the newest that nobody changed. And whether none was without a change.
     pub fn open(&self, word: &str) -> Res<Option<(KeyFile, Secret, bool)>> {
-        let mut second = None; for k in self.read()? { if let Some(s) = k.open(word)? { if k.proven(&s) { return Ok(Some((k, s, false))); } second.get_or_insert((k, s, true)); } } Ok(second)
+        let mut second = None; for k in self.read()?.into_iter().chain(self.aside()) { if let Some(s) = k.open(word)? { if k.proven(&s) { return Ok(Some((k, s, false))); } second.get_or_insert((k, s, true)); } } Ok(second)
     }
+    /// Both copies are there, whole and the same. Only then is a new picture locked with it unasked.
+    pub fn whole(&self) -> bool { let v: Vec<_> = self.at.iter().map(|p| std::fs::read_to_string(p).ok().and_then(|s| KeyFile::read(&s).ok())).collect(); v[0].is_some() && v[0] == v[1] }
+    /// Key files that another one took the place of.
+    fn aside(&self) -> Vec<KeyFile> { let mut v: Vec<KeyFile> = vec![]; for d in self.at.iter().filter_map(|p| p.parent()) { for f in std::fs::read_dir(d).into_iter().flatten().flatten().filter(|f| f.file_name().to_string_lossy().starts_with(ASIDE)).take(20) { let mut s = String::new(); if let Ok(k) = File::open(f.path()).and_then(|f| f.take(65_536).read_to_string(&mut s)).map_err(|e| e.to_string()).and_then(|_| KeyFile::read(&s)) { if !v.contains(&k) { v.push(k); } } } } v }
+    /// Another key, or one that can't be read, is never written over: pictures may hang on it that nobody could open any more.
+    fn put_aside(p: &Path, k: &KeyFile) -> io::Result<()> { match std::fs::read(p) { Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()), Ok(b) if b.is_empty() || std::str::from_utf8(&b).ok().and_then(|s| KeyFile::read(s).ok()).is_some_and(|o| o.public == k.public) => return Ok(()), _ => {} } std::fs::rename(p, p.with_file_name(format!("{ASIDE} {}.txt", hex(&random::<4>().map_err(io::Error::other)?)))) }
     /// Beside it first, then in its place, and read back: this is the one file that can't be made again.
     pub fn write(&self, k: &KeyFile) -> Res<()> {
-        let no = |e: io::Error| { crate::problems::note(crate::problem_list::Problem::KeyFile, &e); fill!("The key file couldn't be saved: {e}", e = e) }; for p in &self.at { if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(no)?; } let n = p.with_extension("new"); let mut f = File::create(&n).map_err(no)?; f.write_all(k.text().as_bytes()).and_then(|_| f.sync_all()).map_err(no)?; drop(f); std::fs::rename(&n, p).map_err(no)?; if std::fs::read_to_string(p).ok().and_then(|s| KeyFile::read(&s).ok()).as_ref() != Some(k) { return Err(tr("The key file wasn't saved properly.").into()); } } Ok(())
+        let no = |e: io::Error| { crate::problems::note(crate::problem_list::Problem::KeyFile, &e); fill!("The key file couldn't be saved: {e}", e = e) }; for p in &self.at { if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(no)?; } let n = p.with_extension("new"); let mut f = File::create(&n).map_err(no)?; f.write_all(k.text().as_bytes()).and_then(|_| f.sync_all()).map_err(no)?; drop(f); Keep::put_aside(p, k).map_err(no)?; std::fs::rename(&n, p).map_err(no)?; if std::fs::read_to_string(p).ok().and_then(|s| KeyFile::read(&s).ok()).as_ref() != Some(k) { return Err(tr("The key file wasn't saved properly.").into()); } } Ok(())
     }
 }
 
@@ -197,6 +205,14 @@ pub mod tests {
         for n in 0..600 { let at = (dice(&mut r) % 400_000) as usize; let k = (dice(&mut r) % if n % 9 == 0 { 90_000 } else { 300 }) as usize; f.seek(SeekFrom::Start(at as u64)).unwrap(); if n % 3 == 0 { let mut o = vec![0; k]; let g = f.read(&mut o).unwrap(); let want = m.get(at..(at + k).min(m.len())).unwrap_or(&[]); assert!(o[..g] == *want, "{n}"); } else if k > 0 { let v: Vec<u8> = (0..k).map(|_| dice(&mut r) as u8).collect(); if m.len() < at + k { m.resize(at + k, 0); } m[at..at + k].copy_from_slice(&v); f.write_all(&v).unwrap(); } }
         f.resize(700_001).unwrap(); m.resize(700_001, 0); f.finish(&Front::default()).unwrap(); let mut o = vec![]; Sealed::open(&p, &s).unwrap().0.read_to_end(&mut o).unwrap(); assert!(o == m);
         let p = d.join("empty"); Sealed::new(&p, &s.public()).unwrap().finish(&Front::default()).unwrap(); assert_eq!(Sealed::open(&p, &s).unwrap().0.read_to_end(&mut vec![]).unwrap(), 0); std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test] fn another_key_is_never_written_over() {
+        let d = dir("aside"); let keep = Keep { at: [d.join("a").join(KEY), d.join("b").join(KEY)] }; let (s, t) = (Secret::new().unwrap(), Secret::new().unwrap()); let r = recovery().unwrap(); let (a, b) = (KeyFile::new(&s, "the first one", &r, None).unwrap(), KeyFile::new(&t, "the second one", &r, None).unwrap());
+        assert!(!keep.whole()); keep.write(&a).unwrap(); assert!(keep.whole()); let opens = |w: &str, s: &Secret| keep.open(w).unwrap().map(|o| o.1.public() == s.public()); let files = || std::fs::read_dir(d.join("a")).unwrap().count();
+        // The same key with another password takes its place and leaves nothing of the old password.
+        keep.write(&KeyFile::new(&s, "the first one, new", &r, Some(&a)).unwrap()).unwrap(); assert_eq!((files(), opens("the first one", &s)), (1, None));
+        keep.write(&b).unwrap(); assert_eq!((files(), opens("the first one, new", &s), opens("the second one", &t), opens("neither", &s)), (2, Some(true), Some(true), None)); assert!(keep.whole());
+        std::fs::write(&keep.at[0], "can't be read").unwrap(); assert!(!keep.whole()); keep.write(&b).unwrap(); assert_eq!(files(), 3); assert!(keep.whole()); std::fs::remove_file(&keep.at[1]).unwrap(); assert!(!keep.whole()); std::fs::remove_dir_all(&d).unwrap();
     }
     #[test] fn the_ways_in() {
         let d = dir("key"); let keep = Keep { at: [d.join("a").join(KEY), d.join("b").join(KEY)] }; assert!(keep.read().unwrap().is_empty()); let s = Secret::new().unwrap(); let r = recovery().unwrap(); assert_eq!((r.len(), plain(&r).len()), (29, 24)); let k = KeyFile::new(&s, "made up for this", &r, None).unwrap(); keep.write(&k).unwrap();

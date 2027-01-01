@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! The locked pictures: where they lie, which there are, and how one is shown or taken out.
-use crate::{fill, words::tr, seal::{self, Front, Keep, Sealed, Secret, EXT, KEY}}; use std::{fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}}; use zeroize::Zeroizing;
+use crate::{fill, words::tr, seal::{self, Front, Keep, Sealed, Secret, EXT, KEY}}; use std::{fs, io::{self, Read, Seek}, path::{Path, PathBuf}, sync::{Arc, Mutex}}; use zeroize::Zeroizing;
 use windows::{core::*, Win32::{Graphics::Imaging::*, System::Com::*}};
 
 /// One that could be opened. Newest first in every list.
@@ -25,7 +25,11 @@ pub fn side_by_side<A: Send, B: Send>(all: Vec<A>, f: impl Fn(A) -> B + Sync) ->
 }
 /// Newest first. A burst stays in one piece, also when it took longer than a second and something else was taken in the same one.
 pub fn in_order(v: &mut [Shot]) { let mut last = std::collections::HashMap::<String, u64>::new(); for f in v.iter().map(|s| &s.front).filter(|f| !f.group.is_empty()) { let l = last.entry(f.group.clone()).or_default(); *l = f.at.max(*l); } v.sort_by_cached_key(|s| { let f = &s.front; std::cmp::Reverse(match last.get(&f.group) { Some(l) => (*l, f.group.clone(), f.name.clone()), None => (f.at, f.name.clone(), String::new()) }) }); }
-pub fn bytes(p: &Path, s: &Secret) -> io::Result<Zeroizing<Vec<u8>>> { let (mut f, _) = Sealed::open(p, s)?; let mut b = Zeroizing::new(Vec::with_capacity(f.len() as usize)); f.read_to_end(&mut b)?; Ok(b) }
+pub fn bytes(p: &Path, s: &Secret) -> io::Result<Zeroizing<Vec<u8>>> { let (mut f, _) = Sealed::open(p, s)?; let mut b = Zeroizing::new(vec![]); if f.len() > MOST { return Err(io::ErrorKind::InvalidData.into()); } b.try_reserve_exact(f.len() as usize).map_err(|_| io::ErrorKind::OutOfMemory)?; f.read_to_end(&mut b)?; Ok(b) }
+/// No picture is larger. Anybody who can write into the folder can put a file there that claims to be.
+const MOST: u64 = 500_000_000;
+/// What it is by its first bytes, and how such a file may end. Nothing else ever comes out: a file from a stranger could call itself a program.
+fn kind(b: &[u8]) -> Option<&'static [&'static str]> { if b.starts_with(&[0xff, 0xd8, 0xff]) { Some(&["jpg", "jpeg"]) } else if b.starts_with(b"\x89PNG") { Some(&["png"]) } else if b.get(4..8) == Some(b"ftyp") { Some(&["mp4"]) } else { None } }
 /// As large as fits into `w` and `h`.
 pub fn decode(b: &[u8], w: i32, h: i32) -> Result<Pic> { unsafe {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); let i: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?; let s = i.CreateStream()?; s.InitializeFromMemory(b)?; let f = i.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
@@ -35,9 +39,10 @@ pub fn decode(b: &[u8], w: i32, h: i32) -> Result<Pic> { unsafe {
 } }
 /// An ordinary copy, readable by everybody, in the ordinary folder. Never over another file.
 pub fn out(s: &Shot, k: &Secret, to: &Path) -> std::result::Result<PathBuf, String> {
-    let no = |e: io::Error| { crate::problems::note(crate::problem_list::Problem::CopyOut, &e); match e.raw_os_error() { Some(112 | 39) => tr("There is no room left on the drive.").into(), _ if e.kind() == io::ErrorKind::InvalidData => tr("It was damaged or changed.").into(), _ => fill!("It couldn't be copied: {e}", e = e) } }; fs::create_dir_all(to).map_err(no)?; let (mut f, _) = Sealed::open(&s.path, k).map_err(no)?;
+    let no = |e: io::Error| { match e.raw_os_error() { Some(112 | 39) => tr("There is no room left on the drive.").into(), _ if e.kind() == io::ErrorKind::InvalidData => tr("It was damaged or changed.").into(), _ => fill!("It couldn't be copied: {e}", e = e) } }; fs::create_dir_all(to).map_err(no)?; let (mut f, _) = Sealed::open(&s.path, k).map_err(no)?;
+    let mut b = [0; 12]; f.read_exact(&mut b).and_then(|_| f.seek(io::SeekFrom::Start(0))).map_err(no)?; let ends = kind(&b).ok_or_else(|| no(io::ErrorKind::InvalidData.into()))?;
     // The name comes out of a file: nothing in it may lead to another folder.
-    let n: String = s.front.name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect(); let n = Path::new(if n.trim_matches(['.', ' ']).is_empty() { "Picture" } else { &n }).to_path_buf(); let (stem, ext) = (n.file_stem().unwrap_or_default().to_string_lossy().to_string(), n.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default());
+    let n: String = s.front.name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect(); let n = Path::new(if n.trim_matches(['.', ' ']).is_empty() { "Picture" } else { &n }).to_path_buf(); let (stem, ext) = (n.file_stem().unwrap_or_default().to_string_lossy().to_string(), n.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()); let ext = format!(".{}", ends.iter().find(|e| **e == ext).unwrap_or(&ends[0]));
     for i in 1..1000 { let p = to.join(if i == 1 { format!("{stem}{ext}") } else { format!("{stem} ({i}){ext}") }); let mut o = match fs::OpenOptions::new().write(true).create_new(true).open(&p) { Ok(o) => o, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(no(e)) }; return match io::copy(&mut f, &mut o).and_then(|_| o.sync_all()) { Ok(()) => Ok(p), Err(e) => { drop(o); let _ = fs::remove_file(&p); Err(no(e)) } }; } Err(tr("It couldn't be copied.").into())
 }
 /// Into Windows' Recycle Bin, still locked. Where there is none, Windows asks first.
@@ -66,6 +71,8 @@ mod tests {
         let d = seal::tests::dir("shelf"); let l = dir(&d); fs::create_dir_all(&l).unwrap(); let s = Secret::new().unwrap(); let px: Vec<u8> = (0..64 * 32).flat_map(|i| if i % 64 < 32 { [200, 30, 30] } else { [20, 20, 220] }).collect(); let b = crate::cam::encode(64, 32, &px, true, 1.0).unwrap();
         put(&l, &s, "old.png", 5, &b); put(&l, &s, "new.png", 9, &b); put(&l, &s, r"..\..\bad:name.png", 7, &b); put(&l, &Secret::new().unwrap(), "theirs", 8, &b); fs::write(l.join(format!("unfinished x.{EXT}")), "x").unwrap(); fs::write(l.join(KEY), "x").unwrap();
         let (v, bad) = list(&l, &s); assert_eq!((v.iter().map(|s| s.front.at).collect::<Vec<_>>(), bad, count(&l)), (vec![9, 7, 5], 1, 4)); let b = bytes(&v[0].path, &s).unwrap(); let p = decode(&b, 32, 100).unwrap(); assert_eq!((p.w, p.h), (32, 16)); assert!(p.px[0] & 0xff > 150 && p.px[31] >> 16 & 0xff > 150, "{:x} {:x}", p.px[0], p.px[31]); assert!(decode(b"rubbish", 9, 9).is_err());
-        let a = out(&v[0], &s, &d).unwrap(); assert_eq!((a.clone(), fs::read(&a).unwrap() == *b), (d.join("new.png"), true)); assert_eq!(out(&v[0], &s, &d).unwrap(), d.join("new (2).png")); let c = out(&v[1], &s, &d).unwrap(); assert_eq!(c.parent().unwrap(), d); fs::remove_dir_all(&d).unwrap();
+        let a = out(&v[0], &s, &d).unwrap(); assert_eq!((a.clone(), fs::read(&a).unwrap() == *b), (d.join("new.png"), true)); assert_eq!(out(&v[0], &s, &d).unwrap(), d.join("new (2).png")); let c = out(&v[1], &s, &d).unwrap(); assert_eq!(c.parent().unwrap(), d);
+        // A file from a stranger that calls itself a program doesn't come out, and a picture never as one.
+        put(&l, &s, "game.exe", 20, b"MZ not a picture at all"); put(&l, &s, "holiday.exe", 19, &b); let (v, _) = list(&l, &s); assert!(out(&v[0], &s, &d).is_err() && !d.join("game.exe").exists()); assert_eq!(out(&v[1], &s, &d).unwrap(), d.join("holiday.png")); fs::remove_dir_all(&d).unwrap();
     }
 }

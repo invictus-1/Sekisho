@@ -14,7 +14,7 @@ const WHO: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;0x12018b;;;IU)(A;;0x12018b;;;B
 const ASK: u32 = 0x12018b;
 const LONG: usize = 64;
 /// How long an asker may take. After that it is the next one's turn.
-const PATIENCE: u32 = 1000;
+const PATIENCE: u32 = 400;
 
 pub struct Pipe { h: Handle, e: Handle }
 impl Pipe {

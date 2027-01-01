@@ -138,14 +138,22 @@ pub fn make(s: u64) { unsafe {
 static ANSWER: Mutex<Option<(i32, String)>> = Mutex::new(None);
 unsafe extern "system" fn made(_: HSWDEVICE, r: HRESULT, _: *const c_void, id: PCWSTR) { *ANSWER.lock().unwrap() = Some((r.0, if id.is_null() { String::new() } else { id.to_string().unwrap_or_default() })); }
 /// A device that only stands there as a camera, without pictures: enough to switch it off and on. Gone ("unplugged") when this ends.
-pub fn dev(s: u64) { unsafe {
-    let hw: Vec<u16> = "SEKISHO_STAND_IN\0\0".encode_utf16().collect(); let i = SW_DEVICE_CREATE_INFO { cbSize: size_of::<SW_DEVICE_CREATE_INFO>() as u32, pszInstanceId: w!("camera0"), pszzHardwareIds: PCWSTR(hw.as_ptr()), CapabilityFlags: 2, pszDeviceDescription: w!("Stand-in camera"), ..Default::default() };
-    let h = match SwDeviceCreate(w!("SEKISHO"), w!("HTREE\\ROOT\\0"), &i, None, Some(made), None) { Ok(h) => h, Err(e) => return println!("device NOT made: {e:?}") };
+pub fn dev(s: u64) { let h = device(w!("SEKISHO"), w!("camera0"), w!("HTREE\\ROOT\\0"), w!("Stand-in camera"), "{ca3e7ab9-b4c3-4ae6-8251-579ef933890f}"); if h.is_some() { std::thread::sleep(Duration::from_secs(s)); } if let Some(h) = h { unsafe { SwDeviceClose(h); } } }
+/// A sound device that only stands there: a microphone, and with `speaker` a speaker on the same device, as in a headset.
+pub fn sound(s: u64, speaker: bool) { const ENDS: &str = "{c166523c-fe0c-4a94-a586-f1a80cfbbf3e}"; let up = w!("SWD\\SEKISHO\\HEADSET0");
+    let mut all = vec![device(w!("SEKISHO"), w!("headset0"), w!("HTREE\\ROOT\\0"), w!("Stand-in headset"), "{4d36e96c-e325-11ce-bfc1-08002be10318}")];
+    if speaker { all.push(device(w!("MMDEVAPI"), w!("{0.0.0.00000000}.{5b0f6a52-7d1e-4c39-9a44-0c2b8f6e1d79}"), up, w!("Stand-in speaker"), ENDS)); }
+    all.push(device(w!("MMDEVAPI"), w!("{0.0.1.00000000}.{5b0f6a52-7d1e-4c39-9a44-0c2b8f6e1d78}"), up, w!("Stand-in microphone"), ENDS));
+    println!("ready"); std::thread::sleep(Duration::from_secs(s)); for h in all.into_iter().rev().flatten() { unsafe { SwDeviceClose(h); } }
+}
+fn device(by: PCWSTR, name: PCWSTR, up: PCWSTR, says: PCWSTR, class: &str) -> Option<HSWDEVICE> { unsafe {
+    let hw: Vec<u16> = "SEKISHO_STAND_IN\0\0".encode_utf16().collect(); let i = SW_DEVICE_CREATE_INFO { cbSize: size_of::<SW_DEVICE_CREATE_INFO>() as u32, pszInstanceId: name, pszzHardwareIds: PCWSTR(hw.as_ptr()), CapabilityFlags: 2, pszDeviceDescription: says, ..Default::default() };
+    *ANSWER.lock().unwrap() = None; let h = match SwDeviceCreate(by, up, &i, None, Some(made), None) { Ok(h) => h, Err(e) => { println!("device NOT made: {e:?}"); return None; } };
     for _ in 0..100 { if ANSWER.lock().unwrap().is_some() { break; } std::thread::sleep(Duration::from_millis(100)); }
-    let Some((r, id)) = ANSWER.lock().unwrap().clone() else { return println!("device NOT made: no answer") }; if r < 0 { return println!("device NOT made: {r:#x}"); }
-    let (mut d, c) = (0, HSTRING::from("{ca3e7ab9-b4c3-4ae6-8251-579ef933890f}")); let l = CM_Locate_DevNodeW(&mut d, &HSTRING::from(id.as_str()), CM_LOCATE_DEVNODE_NORMAL);
+    let Some((r, id)) = ANSWER.lock().unwrap().clone() else { println!("device NOT made: no answer"); return None }; if r < 0 { println!("device NOT made: {r:#x}"); return None; }
+    let (mut d, c) = (0, HSTRING::from(class)); let l = CM_Locate_DevNodeW(&mut d, &HSTRING::from(id.as_str()), CM_LOCATE_DEVNODE_NORMAL);
     let k = CM_Set_DevNode_Registry_PropertyW(d, CM_DRP_CLASSGUID, Some(c.as_ptr() as _), (c.len() as u32 + 1) * 2, 0);
-    println!("stand-in made {id} (found {}, class {})", l.0, k.0); std::thread::sleep(Duration::from_secs(s)); SwDeviceClose(h);
+    println!("stand-in made {id} (found {}, class {})", l.0, k.0); Some(h)
 } }
 pub fn read(share: u32, s: u64) -> String { let t = Instant::now(); let mut n = 0; match unsafe { read_(share, s, &mut n) } { Ok(f) => format!("OK, {n} pictures in {s} s, first after {f} ms"), Err(e) => format!("REFUSED after {n} pictures, {} ms: {:#x} {}", t.elapsed().as_millis(), e.code().0, e.message()) } }
 unsafe fn read_(share: u32, s: u64, n: &mut u32) -> Result<u128> {

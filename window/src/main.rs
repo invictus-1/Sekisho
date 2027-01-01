@@ -4,13 +4,13 @@
 //! the person. It never goes online and keeps two small text files.
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
-#[allow(dead_code)] mod access; #[allow(dead_code)] mod cam; #[allow(dead_code)] mod hand; #[cfg(any(test, feature = "made-up"))] mod made; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; #[allow(dead_code)] mod folders; mod install; mod page; mod setup_window; #[allow(dead_code)] mod play; #[allow(dead_code)] mod seal; #[allow(dead_code)] mod shelf; mod store; mod stream; #[rustfmt::skip] mod problem_list; #[allow(dead_code)] mod problems; mod theme; mod who; mod words; #[cfg(test)] mod words_list;
+#[allow(dead_code)] mod access; #[allow(dead_code)] mod cam; mod code; mod paper; #[allow(dead_code)] mod hand; #[cfg(any(test, feature = "made-up"))] mod made; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; #[allow(dead_code)] mod folders; mod install; mod page; mod setup_window; #[allow(dead_code)] mod play; #[allow(dead_code)] mod seal; #[allow(dead_code)] mod shelf; mod store; mod stream; #[rustfmt::skip] mod problem_list; #[allow(dead_code)] mod problems; mod theme; mod who; mod words; #[cfg(test)] mod words_list;
 use words::{choose, tr}; use problem_list::Problem; use problems::{note, Detail}; use cam::Cam; use gfx::{Canvas, R}; use page::{Act, Field, Form, Item, Menu, Mode, Page, Stage, View}; use play::Player; use seal::{Keep, KeyFile, Secret}; use shelf::Shot; use folders::Folders; use zeroize::Zeroizing; use sekisho::win::{pipe, record, service, setup, wide}; use std::{cell::RefCell, ptr::{null, null_mut}, rc::Rc, sync::{atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}, Arc, Mutex}, time::{Duration, Instant}}; use store::Look;
-use windows_sys::Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{Com::CoInitializeEx, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*, Time::*}, UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}};
+use windows_sys::Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{Com::CoInitializeEx, LibraryLoader::*, Registry::*, Threading::*, Time::*}, UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}};
 
 const CLASS: &str = "SekishoWindow";
 /// The lock said something new, somebody began or stopped, the icon in the corner, an opening came to its end, a second start.
-const WM_LOCK: u32 = WM_APP + 1; const WM_WHO: u32 = WM_APP + 2; const WM_TRAY: u32 = WM_APP + 3; const WM_ASKED: u32 = WM_APP + 4; const WM_SHOW: u32 = WM_APP + 6; /** The camera has something new. */ const WM_FRAME: u32 = WM_APP + 7; /** Something about the locked pictures is done, or the video that plays has something new. */ const WM_PICS: u32 = WM_APP + 8; const WM_PLAY: u32 = WM_APP + 9;
+const WM_LOCK: u32 = WM_APP + 1; const WM_WHO: u32 = WM_APP + 2; const WM_TRAY: u32 = WM_APP + 3; const WM_ASKED: u32 = WM_APP + 4; const WM_SHOW: u32 = WM_APP + 6; /** The camera has something new. */ const WM_FRAME: u32 = WM_APP + 7; /** Something about the locked pictures is done, or the video that plays has something new. */ const WM_PICS: u32 = WM_APP + 8; const WM_PLAY: u32 = WM_APP + 9; /** Lock the pictures, as soon as the window can. */ const WM_SHUT: u32 = WM_APP + 10;
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static SAID: Mutex<Option<String>> = Mutex::new(None); static ASKED: Mutex<String> = Mutex::new(String::new()); static SOON: AtomicBool = AtomicBool::new(false); /** A picture waits already: a slow screen gets fewer, and never a queue of old ones. */ static FRAME: AtomicBool = AtomicBool::new(false);
 /// What a thread worked out about the locked pictures, and for which opening: what comes after it was locked again counts no more.
@@ -23,10 +23,13 @@ fn work(turn: u32, f: impl FnOnce() -> Done + Send + 'static) { std::thread::spa
 fn post(m: u32) { unsafe { PostMessageW(WINDOW.load(SeqCst) as HWND, m, 0, 0); } }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
-struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** The minute last drawn. */ minute: u64, cam: Option<Cam>, /** It was told to let go. */ ending: bool, /** Where the live picture stands. */ pic: Option<R>, /** When the timer takes the picture, and how long the screen flashes. */ due: Option<Instant>, flash: Option<Instant>, /** The slider the mouse holds. */ drag: Option<(Act, R)>, rolls: Option<Roll>, /** It came to a stop: look what is under the mouse. */ under: bool, shelf: Shelf }
+struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** Who made it close, until it is closed. */ out: Option<String>, /** When a sheet or a code was looked for. */ sought: Instant, /** The minute last drawn. */ minute: u64, cam: Option<Cam>, /** It was told to let go. */ ending: bool, /** Where the live picture stands. */ pic: Option<R>, /** When the timer takes the picture, and how long the screen flashes. */ due: Option<Instant>, flash: Option<Instant>, /** The slider the mouse holds. */ drag: Option<(Act, R)>, rolls: Option<Roll>, /** It came to a stop: look what is under the mouse. */ under: bool, shelf: Shelf }
 /// The locked pictures, as far as the page doesn't show it.
 struct Shelf { keep: Option<Keep>, file: Option<KeyFile>, /** New ones may be locked with it: nobody changed it, as far as is known. */ sure: bool, /** Only while it is open. */ secret: Option<Arc<Secret>>, /** Made, and not written down yet. */ fresh: Option<(KeyFile, Arc<Secret>)>, film: Option<Player>, turn: u32, /** When somebody last did something here. */ last: Instant, /** How far down the page was before one was shown large. */ back: i32, /** The first half of a sign that comes in two. */ half: u16, /** Enter came while the word before it was still being tried. */ enter: bool, /** The button went down on the pictures: where on the whole page, whether a frame is drawn by now, and what was chosen before. */ band: Option<Band>, /** A folder was opened here just now: the second half of a double click counts for nothing. */ entered: Option<(Instant, i32, i32)>, /** The list of folders couldn't be read: it is put aside before another one is written. */ torn: bool, /** Japanese and other input by several keys is on: only for the name of a folder. */ ime: bool }
 /// The page on its way: where it is, where it goes, when it moved last.
+type Sought = (Mode, Option<[(f64, f64); 4]>, Option<String>);
+/// What was found in the last picture, and whether somebody is looking.
+static FOUND: Mutex<Option<Sought>> = Mutex::new(None); static SEEKS: AtomicBool = AtomicBool::new(false);
 struct Roll { at: f32, to: i32, when: Instant }
 struct Band { x: i32, y: i32, on: bool, before: (std::collections::HashSet<std::path::PathBuf>, std::collections::HashSet<u32>), /** It began on a chosen one: they are carried to a folder. */ carry: bool, /** Many were being chosen before, and what lay under the mouse. */ was: bool, tile: Option<Act> }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -37,18 +40,23 @@ fn unix() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_E
 fn here(at: u64) -> [u32; 5] { unsafe { let t = (at + 11_644_473_600) * 10_000_000; let f = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 }; let (mut a, mut b) = (std::mem::zeroed(), std::mem::zeroed()); FileTimeToSystemTime(&f, &mut a); if SystemTimeToTzSpecificLocalTime(null(), &a, &mut b) == 0 { b = a; } [b.wYear, b.wMonth, b.wDay, b.wHour, b.wMinute].map(|x| x as u32) } }
 fn windows_dark() -> bool { let (k, n, mut v, mut l) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("AppsUseLightTheme"), 1u32, 4); unsafe { RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as _, &mut l) == ERROR_SUCCESS && v == 0 } }
 
+/// When the gate answered last, in thousandths of a second since the PC started. An older answer is no answer: others can keep us waiting for it.
+static HEARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); const OLD: u64 = 5_000;
 /// Asks the lock every second, and at once after something was done.
-fn keep_asking() { std::thread::spawn(|| loop {
+fn keep_asking() {
+    std::thread::spawn(|| loop { std::thread::sleep(Duration::from_secs(1)); if sekisho::win::now().saturating_sub(HEARD.load(SeqCst)) > OLD && lock(&SAID).take().is_some() { post(WM_LOCK); } });
+    std::thread::spawn(|| loop {
     // Without the service nobody answers, and asking would only wait.
-    let s = service::number().and_then(|_| pipe::ask("status")); *lock(&SAID) = s; post(WM_LOCK); let t = Instant::now(); while t.elapsed() < Duration::from_secs(1) && !SOON.swap(false, SeqCst) { std::thread::sleep(Duration::from_millis(50)); }
+    let s = service::number().and_then(|_| pipe::ask("status")); if s.is_some() { HEARD.store(sekisho::win::now(), SeqCst); } *lock(&SAID) = s; post(WM_LOCK); let t = Instant::now(); while t.elapsed() < Duration::from_secs(1) && !SOON.swap(false, SeqCst) { std::thread::sleep(Duration::from_millis(50)); }
 }); }
-fn close(camera: bool, microphone: bool) { std::thread::spawn(move || { pipe::ask(match (camera, microphone) { (true, true) => "close", (true, _) => "close camera", _ => "close microphone" }); SOON.store(true, SeqCst); }); }
+/// Windows' own way first: no other program can stand in front of it. Whether it worked shows in the gate's next answer.
+fn close(camera: bool, microphone: bool) { std::thread::spawn(move || { if !service::close(camera, microphone) { pipe::ask(match (camera, microphone) { (true, true) => "close", (true, _) => "close camera", _ => "close microphone" }); } SOON.store(true, SeqCst); }); }
 /// Starts the lock's own program in Program Files with Windows' question. This program can't say yes for anybody.
 fn open(h: HWND, what: String) { let h = h as isize; std::thread::spawn(move || unsafe {
     CoInitializeEx(null(), 2 | 4); let Some(exe) = setup::exe() else { return }; let (v, e, p) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&what));
     let mut i: SHELLEXECUTEINFOW = std::mem::zeroed(); i.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32; i.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI; i.hwnd = h as HWND; i.lpVerb = v.as_ptr(); i.lpFile = e.as_ptr(); i.lpParameters = p.as_ptr(); i.nShow = SW_HIDE;
     *lock(&ASKED) = if ShellExecuteExW(&mut i) == 0 { let e = GetLastError(); if e == ERROR_CANCELLED { tr("You said no, so it stays as it was.") } else { note(Problem::Ask, Detail::System(e as i32)); tr("Windows couldn't ask you, so it stays as it was.") } } else {
-        let mut code = 1; WaitForSingleObject(i.hProcess, 30_000); GetExitCodeProcess(i.hProcess, &mut code); CloseHandle(i.hProcess); if code == 0 { "" } else { note(Problem::Refused, Detail::None); tr("The gate refused, so it stays as it was.") }
+        let mut code = 1; let over = WaitForSingleObject(i.hProcess, 60_000) == WAIT_OBJECT_0; GetExitCodeProcess(i.hProcess, &mut code); CloseHandle(i.hProcess); if !over { tr("The gate hasn't answered yet. As soon as it opens, it shows here.") } else if code == 0 { "" } else { note(Problem::Refused, Detail::None); tr("The gate refused, so it stays as it was.") }
     }.into();
     SOON.store(true, SeqCst); post(WM_ASKED);
 }); }
@@ -96,13 +104,14 @@ impl App {
             // A slider is moved, not pressed.
             Act::Hand(_) | Act::Seek | Act::Field(_) => {} Act::Auto(k) => if let Some(o) = self.knob(k) { self.hand(k, if o.can_auto && !o.auto { None } else if o.can_auto { Some(o.now) } else { Some(o.first) }); },
             Act::Grid => { self.v.set.grid ^= true; self.keep(); } Act::Mirror => { self.v.set.mirror ^= true; self.keep(); } Act::Sound => { self.v.set.sound ^= true; self.keep(); }
-            Act::Mode(v) => if self.v.live.told.since.is_none() { self.v.live.mode = v; self.due = None; self.v.live.count = None; },
+            Act::Mode(v) => if self.v.live.told.since.is_none() { self.v.live.mode = v; self.due = None; self.v.live.count = None; self.v.live.frame = None; self.v.live.code.clear(); if self.v.live.told.since.is_none() { self.v.live.told.fault = None; } },
+            Act::Copy => { let ok = unsafe { copied(self.h, &self.v.live.code) }; self.v.say = if ok { tr("Copied.") } else { tr("Couldn't copy it. Another program may be using the clipboard. Try again.") }.into(); }
             Act::Live => { self.v.live.armed = true; self.v.live.fault = None; self.tend(); } Act::Dark => self.dark(),
             Act::Shoot => self.shoot(),
             Act::Folder if self.v.locks() => return self.act(Act::Page(Page::Pics)),
             Act::Folder => if let Some(d) = cam::folder() { let _ = std::fs::create_dir_all(&d); let (v, d) = (wide("open"), wide(&d.to_string_lossy())); unsafe { ShellExecuteW(self.h, v.as_ptr(), d.as_ptr(), null(), null(), SW_SHOWNORMAL); } },
             Act::Close(c, m) => close(c, m),
-            Act::Know(p) => { if !self.v.set.knows(&p) { self.v.set.known.push(p); } self.keep(); }
+            Act::Know(p) => { if p.contains('\\') && !self.v.set.knows(&p) { self.v.set.known.push(p); } self.keep(); }
             Act::Forget(p) => { self.v.set.known.retain(|k| *k != p); self.keep(); }
             Act::Keeps => { let on = !problems::is_on(); let ok = problems::set_on(on); self.v.trouble = page::trouble::ask(); if !ok { self.v.say = tr("That didn't work, so it stays as it was. Is there room on the drive?").into(); } }
             Act::Home => { self.act(Act::Page(Page::Set)); }
@@ -144,7 +153,7 @@ impl App {
     /// Which key there is. Asked once, at the beginning.
     fn find(&mut self) {
         let Some(d) = cam::folder() else { return }; self.shelf.keep = shelf::keep(&d); let Some(k) = &self.shelf.keep else { return }; let n = shelf::count(&shelf::dir(&d)); self.v.pics.count = n;
-        self.v.pics.stage = match k.read() { Err(e) => { note(Problem::KeyFile, Detail::None); Stage::Broken(e) } Ok(v) if v.is_empty() => if n > 0 { note(Problem::KeyFile, Detail::None); Stage::Broken(tr("The key file of your locked pictures is missing.").into()) } else { Stage::New }, Ok(mut v) => { self.shelf.sure = v.iter().all(|k| k.public == v[0].public); self.shelf.file = Some(v.swap_remove(0)); Stage::Shut } };
+        self.shelf.sure = false; self.v.pics.stage = match k.read() { Err(e) => { note(Problem::KeyFile, Detail::None); Stage::Broken(e) } Ok(v) if v.is_empty() => if n > 0 { note(Problem::KeyFile, Detail::None); Stage::Broken(tr("The key file of your locked pictures is missing.").into()) } else { Stage::New }, Ok(mut v) => { self.shelf.sure = k.whole(); if v.iter().any(|k| k.public != v[0].public) { self.v.pics.note = tr("There are two different key files here. Each password opens its own pictures.").into(); } self.shelf.file = Some(v.swap_remove(0)); Stage::Shut } };
     }
     /// What there is, anew.
     fn fill(&mut self) { let Some(d) = cam::folder().map(|d| shelf::dir(&d)) else { return }; match self.shelf.secret.clone() { Some(s) => { self.v.pics.busy = !self.v.pics.known; work(self.shelf.turn, move || { let (v, bad) = shelf::list(&d, &s); Done::List(v, bad, Folders::read(&d, &s)) }); } None => self.v.pics.count = shelf::count(&d) } }
@@ -184,7 +193,7 @@ impl App {
     /// The button is up or taken away. Returns whether there was a frame.
     fn end_band(&mut self) -> bool { self.v.pics.band = None; self.v.pics.carry = None; let on = self.shelf.band.take().is_some_and(|b| b.on); if on { unsafe { KillTimer(self.h, 3); } self.again(); } on }
     /// Everything that was open is forgotten.
-    fn shut(&mut self) { if self.shelf.secret.is_none() && self.shelf.fresh.is_none() { return; } self.end_band(); if self.v.menu == Some(Menu::Pics) { self.v.menu = None; } self.shelf.film = None; self.shelf.secret = None; self.shelf.fresh = None; self.shelf.enter = false; self.shelf.turn += 1; self.v.pics.shut(); if self.shelf.file.is_none() && self.v.pics.stage == Stage::Shut { self.v.pics.stage = Stage::New; } if self.v.page == Page::Pics { self.c.pixels().fill(0); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); self.again(); }
+    fn shut(&mut self) { if self.shelf.secret.is_none() && self.shelf.fresh.is_none() && !self.v.pics.busy && self.v.pics.typed.iter().all(|t| t.is_empty()) { return; } self.c.unsay(); self.end_band(); if self.v.menu == Some(Menu::Pics) { self.v.menu = None; } self.shelf.film = None; self.shelf.secret = None; self.shelf.fresh = None; self.shelf.enter = false; self.shelf.turn += 1; self.v.pics.shut(); if self.shelf.file.is_none() && self.v.pics.stage == Stage::Shut { self.v.pics.stage = Stage::New; } if self.v.page == Page::Pics { self.c.pixels().fill(0); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); self.again(); }
     fn go(&mut self) {
         if let (Some(f), Stage::Open) = (self.v.pics.form, &self.v.pics.stage) {
             let p = &mut self.v.pics; let mut d = p.dirs.clone(); let r = match f { Form::New => d.add(p.here, &p.typed[3]).map(Some), Form::Call(i) => d.call(i, &p.typed[3]).map(|_| None) };
@@ -200,6 +209,8 @@ impl App {
             }
             Stage::Show(key) => {
                 if *seal::plain(key) != *seal::plain(&self.v.pics.typed[2]) { self.v.pics.note = tr("That isn't the key above. Compare it letter by letter.").into(); return; } let (Some((f, s)), Some(k)) = (self.shelf.fresh.take(), &self.shelf.keep) else { return };
+                // A drive that wasn't there at the start may have brought pictures with a key of their own.
+                if self.shelf.file.is_none() && !matches!(k.read(), Ok(v) if v.is_empty()) { self.find(); self.v.pics.forget(); self.v.pics.note = tr("There are locked pictures here after all. Open them with their own password.").into(); return; }
                 // Only now is anything written: whoever stops before this has lost nothing.
                 if let Err(e) = k.write(&f) { self.v.pics.note = e; self.shelf.fresh = Some((f, s)); return; } let first = self.shelf.file.is_none(); self.shelf.file = Some(f); self.shelf.secret = Some(s); self.shelf.sure = true; if first { self.v.set.locked = true; self.keep(); } self.v.pics.forget(); self.v.pics.stage = Stage::Open; self.v.focus = None; self.fill();
             }
@@ -216,13 +227,13 @@ impl App {
             Done::In(Ok(Some((k, s, bad)))) => {
                 self.v.pics.forget(); self.shelf.enter = false; self.shelf.secret = Some(s); self.shelf.last = Instant::now();
                 // Both copies as they should be. If none is, only a new password makes a whole one again.
-                if bad { self.shelf.sure = false; self.v.pics.stage = Stage::Change; self.v.pics.note = tr("Something changed the key file. Your pictures are still there. Choose a password anew, so that the file is whole again.").into(); self.v.focus = Some(Act::Field(Field::Word)); } else { if let Some(o) = self.shelf.keep.as_ref().filter(|o| o.at.iter().any(|p| std::fs::read_to_string(p).ok().and_then(|s| KeyFile::read(&s).ok()).as_ref() != Some(&k))) { if let Err(e) = o.write(&k) { self.v.pics.note = e; } } self.shelf.sure = true; self.v.pics.stage = Stage::Open; self.v.focus = None; self.v.keys = false; }
+                if bad { self.shelf.sure = false; self.v.pics.stage = Stage::Change; self.v.pics.note = tr("Something changed the key file. The pictures from before are still there, but some taken since then may not open. Choose a password anew, so that the file is whole again.").into(); self.v.focus = Some(Act::Field(Field::Word)); } else { if let Some(o) = self.shelf.keep.as_ref().filter(|o| o.at.iter().any(|p| std::fs::read_to_string(p).ok().and_then(|s| KeyFile::read(&s).ok()).as_ref() != Some(&k))) { if let Err(e) = o.write(&k) { self.v.pics.note = e; } } self.shelf.sure = true; self.v.pics.stage = Stage::Open; self.v.focus = None; self.v.keys = false; }
                 self.shelf.file = Some(k); self.fill();
             }
             Done::List(v, bad, d) => {
                 let p = &mut self.v.pics; let at = p.view.and_then(|i| p.list.get(i)).map(|s| s.path.clone()); let first = !p.known;
                 // Read once: from then on what is known here is newer than what a thread read.
-                if first { p.known = true; match d { Ok(d) => p.dirs = d, Err(e) => { note(Problem::Folders, Detail::None); p.note = e; self.shelf.torn = true; } } }
+                if first { p.known = true; match d { Ok(d) => p.dirs = d, Err(e) => { p.note = e; self.shelf.torn = true; } } }
                 p.bad = bad; p.list.clear(); p.rest.clear(); p.arrange(v); let there: std::collections::HashSet<_> = p.list.iter().map(|s| s.path.clone()).collect(); p.picked.retain(|f| there.contains(f));
                 p.view = at.and_then(|a| p.list.iter().position(|s| s.path == a)); if p.view.is_none() { p.film = None; self.shelf.film = None; }
             }
@@ -230,7 +241,7 @@ impl App {
             Done::Bin(n, gone, d) => {
                 let gone: std::collections::HashSet<_> = gone.into_iter().collect(); let v = &mut self.v.pics; v.list.retain(|s| !gone.contains(&s.path)); v.rest.retain(|s| !gone.contains(&s.path)); v.picked.retain(|f| !gone.contains(f)); let full = gone.len() == n;
                 // A folder goes only when everything in it went.
-                let mut no = None; if full && !d.is_empty() { v.picked_dirs.clear(); let mut f = v.dirs.clone(); f.drop(&d); no = self.save(f).err(); } else { v.arrange(vec![]); } if !full { note(Problem::Bin, Detail::None); } let v = &mut self.v.pics; if v.chosen() == 0 || !v.picking { v.leave(); } let left = v.list.len();
+                let mut no = None; if full && !d.is_empty() { v.picked_dirs.clear(); let mut f = v.dirs.clone(); f.drop(&d); no = self.save(f).err(); } else { v.arrange(vec![]); } let v = &mut self.v.pics; if v.chosen() == 0 || !v.picking { v.leave(); } let left = v.list.len();
                 if let Some(i) = v.view { if left == 0 { self.act(Act::All); } else { self.see(i.min(left - 1)); } }
                 self.v.pics.note = no.unwrap_or_else(|| match (n, gone.len()) { (0, _) => tr("Gone. There was nothing in it.").into(), (1, 1) => tr("It is in Windows' Recycle Bin, still locked.").into(), (1, _) => tr("It couldn't be put into the bin.").into(), (n, g) if n == g => fill!("{n} are in Windows' Recycle Bin, still locked.", n = g), (n, g) => fill!("{n} are in the bin, {m} couldn't be put there.", n = g, m = n - g) });
             }
@@ -238,17 +249,17 @@ impl App {
     }
     fn see(&mut self, i: usize) {
         self.shelf.film = None; let p = &mut self.v.pics; (p.film, p.big) = (None, None); p.note.clear(); if i >= p.list.len() { p.view = None; return; } p.view = Some(i); self.v.scroll = 0; if !p.list[i].front.video { self.v.focus = None; return; } self.v.focus = Some(Act::Play);
-        let f = self.shelf.secret.as_ref().and_then(|s| shelf::stream(&p.list[i].path, s).ok()).and_then(|f| Player::new(self.h, &f, false, || post(WM_PLAY)).ok()); if f.is_none() { note(Problem::Show, Detail::None); p.note = tr("This video can't be played.").into(); } self.shelf.film = f;
+        let f = self.shelf.secret.as_ref().and_then(|s| shelf::stream(&p.list[i].path, s).ok()).and_then(|f| Player::new(self.h, &f, false, || post(WM_PLAY)).ok()); if f.is_none() { p.note = tr("This video can't be played.").into(); } self.shelf.film = f;
     }
     /// The video moved on.
-    fn film(&mut self) { let Some(f) = &self.shelf.film else { unsafe { KillTimer(self.h, 2); } return; }; f.rest(); let (at, long) = f.time(); let on = f.plays(); if on { self.shelf.last = Instant::now(); unsafe { SetTimer(self.h, 2, 200, None); } } else { unsafe { KillTimer(self.h, 2); } } if f.bad() { let s = tr("This video can't be played."); if self.v.pics.note != s { note(Problem::Show, Detail::None); self.v.pics.note = s.into(); } } self.v.pics.film = Some((on, at, long, f.ready() && !f.bad())); self.again(); }
+    fn film(&mut self) { let Some(f) = &self.shelf.film else { unsafe { KillTimer(self.h, 2); } return; }; f.rest(); let (at, long) = f.time(); let on = f.plays(); if on { self.shelf.last = Instant::now(); unsafe { SetTimer(self.h, 2, 200, None); } } else { unsafe { KillTimer(self.h, 2); } } if f.bad() { let s = tr("This video can't be played."); if self.v.pics.note != s { self.v.pics.note = s.into(); } } self.v.pics.film = Some((on, at, long, f.ready() && !f.bad())); self.again(); }
     /// Small and large pictures, as large as they are needed now. One that can't be read stays empty. Returns whether to draw again.
     fn ready(&mut self, need: &page::Need) -> bool {
         let none = || shelf::Pic { w: 0, h: 0, px: vec![] }; let p = &mut self.v.pics; // Those far away from here are let go of.
         if let Some(n) = need.first().filter(|_| p.small.len() > 400) { let n = n.0; p.small.retain(|i, _| i.abs_diff(n) < 200); }
         let todo: Vec<_> = need.iter().filter_map(|(i, w, h)| Some((*i, *w, (*h)?, &p.list.get(*i)?.front.thumb))).collect();
         for (i, w, o) in shelf::side_by_side(todo, |(i, w, h, b)| (i, w, shelf::decode(b, w, h).ok())) { p.small.insert(i, (w, Rc::new(o.unwrap_or_else(none)))); }
-        if let [(i, w, None), (_, h, None)] = need[..] { let Some(s) = p.list.get(i) else { return false }; let o = if s.front.video { shelf::decode(&s.front.thumb, w, h).ok() } else { self.shelf.secret.as_ref().and_then(|k| shelf::bytes(&s.path, k).ok()).and_then(|b| shelf::decode(&b, w, h).ok()) }; if o.is_none() && !s.front.video { note(Problem::Show, Detail::None); p.note = tr("It was damaged or changed, and can't be shown.").into(); } p.big = Some((i, w, h, Rc::new(o.unwrap_or_else(none)))); } true
+        if let [(i, w, None), (_, h, None)] = need[..] { let Some(s) = p.list.get(i) else { return false }; let o = if s.front.video { shelf::decode(&s.front.thumb, w, h).ok() } else { self.shelf.secret.as_ref().and_then(|k| shelf::bytes(&s.path, k).ok()).and_then(|b| shelf::decode(&b, w, h).ok()) }; if o.is_none() && !s.front.video { p.note = tr("It was damaged or changed, and can't be shown.").into(); } p.big = Some((i, w, h, Rc::new(o.unwrap_or_else(none)))); } true
     }
     /// Asked at every key and whenever the window comes to the front: it can be switched on anywhere.
     fn caps(&mut self) { let on = unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0; if on != self.v.pics.caps { self.v.pics.caps = on; self.again(); } }
@@ -256,7 +267,7 @@ impl App {
     fn held(&self) -> bool { self.v.pics.busy && self.v.pics.stage != Stage::Shut }
     /// One more letter into the field that the keyboard stands in.
     fn letter(&mut self, c: u16) {
-        let Some(Act::Field(f)) = self.v.focus else { return }; if self.held() || !self.items.iter().any(|i| i.act == Act::Field(f)) { return; } let s = &mut self.v.pics.typed[f as usize]; let half = std::mem::take(&mut self.shelf.half);
+        let Some(Act::Field(f)) = self.v.focus else { return }; if self.held() || !self.items.iter().any(|i| i.act == Act::Field(f)) { return; } let s = &mut self.v.pics.typed[f as usize]; if s.capacity() < 800 { let mut n = Zeroizing::new(String::with_capacity(800)); n.push_str(s); *s = n; } let half = std::mem::take(&mut self.shelf.half);
         match c { 8 => { s.pop(); } 0x7f => s.clear(), 22 => { let t = unsafe { pasted(self.h) }; s.extend(t.trim_matches(['\r', '\n']).chars().filter(|c| !c.is_control())); } c if c < 32 => return, c if (0xd800..0xdc00).contains(&c) => { self.shelf.half = c; return; } c => for o in char::decode_utf16([half, c].into_iter().filter(|c| *c != 0)).flatten() { s.push(o); } }
         // Long enough for every sentence, and never endless.
         while s.chars().count() > 200 { s.pop(); } self.again();
@@ -280,7 +291,7 @@ impl App {
     fn hand(&mut self, k: hand::Kind, v: Option<i32>) { if let (Some(c), false) = (&self.cam, self.ending) { c.set(k, v); self.v.live.told.knobs = c.told().knobs; self.again(); } }
     fn slide(&mut self, x: i32) { if let Some((a, r)) = self.drag.clone() { let p = page::part(&self.c, r, x); let Act::Hand(k) = a else { if let Some(f) = &self.shelf.film { f.go(f.time().1 * p.clamp(0.0, 1.0) as f64); self.film(); } return; }; if let Some(o) = self.knob(k) { let v = o.at(p); if o.auto || v != o.now { self.hand(k, Some(v)); } } } }
     fn shoot(&mut self) {
-        let Some(c) = &self.cam else { return }; if self.ending || self.v.live.told.frame.is_none() { return; }
+        let Some(c) = &self.cam else { return }; if self.ending || self.v.live.told.frame.is_none() || self.v.live.mode == Mode::Code { return; }
         if self.v.live.told.since.is_some() { c.stop(); } else if self.due.take().is_some() { self.v.live.count = None; }
         else if self.v.set.timer > 0 { self.due = Some(Instant::now() + Duration::from_secs(self.v.set.timer as u64)); self.v.live.count = Some(self.v.set.timer as u32); unsafe { SetTimer(self.h, 1, 100, None); } } else { self.take(); }
     }
@@ -288,12 +299,19 @@ impl App {
         let (Some(c), Some(d)) = (&self.cam, cam::folder()) else { return };
         // Locked, or not at all: never open by mistake.
         let key = if !self.v.locks() { None } else if let Some(f) = self.shelf.file.as_ref().filter(|_| self.shelf.sure) { Some(f.public) } else { c.refuse(tr("Nothing was saved, because the key file can't be trusted. Look at the Pictures page.")); return; }; let d = if key.is_some() { shelf::dir(&d) } else { d }; let to = |path| cam::To { path, key };
-        match self.v.live.mode { Mode::Video => c.record(to(cam::free(&d, "mp4")), self.v.set.sound && self.v.can(1)), Mode::Burst => c.burst(to(cam::burst(&d)), self.v.set.burst as u32, self.v.set.png), Mode::Lapse => c.lapse(to(cam::free(&d, "mp4")), Duration::from_secs(self.v.set.every as u64)), Mode::Photo => { let png = self.v.set.png; c.photo(to(cam::free(&d, if png { "png" } else { "jpg" })), png); self.v.live.flash = true; self.flash = Some(Instant::now()); unsafe { SetTimer(self.h, 1, 100, None); } } }
+        match self.v.live.mode { Mode::Video => c.record(to(cam::free(&d, "mp4")), self.v.set.sound && self.v.can(1)), Mode::Burst => c.burst(to(cam::burst(&d)), self.v.set.burst as u32, self.v.set.png), Mode::Lapse => c.lapse(to(cam::free(&d, "mp4")), Duration::from_secs(self.v.set.every as u64)), Mode::Code => {} m => { let png = self.v.set.png; let f = to(cam::free(&d, if png { "png" } else { "jpg" })); if m == Mode::Sheet { c.sheet(f, png); } else { c.photo(f, png); } self.v.live.flash = true; self.flash = Some(Instant::now()); unsafe { SetTimer(self.h, 1, 100, None); } } }
     }
     fn tick(&mut self) {
         let now = Instant::now(); if self.flash.is_some_and(|f| now - f > Duration::from_millis(120)) { self.flash = None; self.v.live.flash = false; }
         if let Some(d) = self.due { if now >= d { self.due = None; self.v.live.count = None; self.take(); self.again(); } else { self.v.live.count = Some((d - now).as_millis().div_ceil(1000) as u32); } }
         if self.due.is_none() && self.flash.is_none() { unsafe { KillTimer(self.h, 1); } }
+    }
+    /// Looks for a sheet or a code in the picture, one after the other and a few times a second, on a thread of its own.
+    fn seek(&mut self) {
+        let m = self.v.live.mode; if !matches!(m, Mode::Sheet | Mode::Code) || self.v.live.told.frame.is_none() { self.v.live.frame = None; return; }
+        if let Some((of, f, s)) = lock(&FOUND).take() { if of == m { if m == Mode::Sheet && f.is_some() != self.v.live.frame.is_some() { self.again(); } self.v.live.frame = f; if let Some(s) = s.filter(|s| *s != self.v.live.code) { self.v.live.code = s; self.again(); } } }
+        if SEEKS.load(SeqCst) || self.sought.elapsed() < Duration::from_millis(120) { return; } let Some(f) = self.v.live.told.frame.clone() else { return }; SEEKS.store(true, SeqCst); self.sought = Instant::now();
+        std::thread::spawn(move || { let r = std::panic::catch_unwind(|| if m == Mode::Sheet { (m, paper::find(&f), None) } else { match code::read(&f.b, f.w, f.h) { Some((s, q)) => (m, Some(q), Some(code::clean(&s)).filter(|s| !s.is_empty())), None => (m, None, None) } }); *lock(&FOUND) = r.ok(); SEEKS.store(false, SeqCst); });
     }
     /// The camera said something.
     fn frame(&mut self) {
@@ -302,6 +320,7 @@ impl App {
         // Written down at once: after a crash the next start puts it back. Before the camera has said its name nothing is known.
         if !self.v.live.told.name.is_empty() { let (n, w) = (self.v.live.told.name.clone(), self.v.live.told.owed.clone()); let was = self.v.set.owed.iter().find(|o| o.0 == n).map(|o| &o.1); if was.map_or(!w.is_empty(), |o| *o != w) && (over || self.v.live.told.frame.is_some()) { self.v.set.owed.retain(|o| o.0 != n); if !w.is_empty() { self.v.set.owed.push((n, w)); } self.keep(); } }
         let l = &mut self.v.live; if over { l.long = None; self.cam = None; if !std::mem::take(&mut self.ending) { self.v.live.armed = false; self.due = None; self.v.live.count = None; if self.v.can(0) { self.v.live.fault = self.v.live.told.fault; } } self.tend(); return self.again(); }
+        self.seek();
         // Recorded while another page was open: it lets go as soon as that is over.
         if old.0.3 && self.v.live.told.since.is_none() { self.tend(); }
         // A picture alone is drawn alone: the rest of the page stays as it is.
@@ -326,7 +345,7 @@ impl App {
     fn heard(&mut self) {
         let seen = self.seen(); let was = self.v.open(); let could = self.v.can(0); let before = self.v.lock; let new = lock(&SAID).as_deref().and_then(page::stands);
         // One answer that is late says nothing: it may just be switching. Three in a row do.
-        self.missed = if new.is_some() { 0 } else { self.missed + 1 }; if new.is_some() || self.missed >= 3 || service::number().is_none() { if new.is_none() && (self.v.lock.is_some() || self.v.early) { note(Problem::GateSilent, Detail::None); } self.v.lock = new; self.v.early = false; } let l = self.v.lock.unwrap_or_default();
+        let runs = service::number().is_some(); self.missed = if new.is_some() { 0 } else { self.missed + 1 }; if new.is_some() || self.missed >= 3 || !runs || sekisho::win::now().saturating_sub(HEARD.load(SeqCst)) > OLD { if new.is_none() && (self.v.lock.is_some() || self.v.early) { note(Problem::GateSilent, Detail::None); } if new != self.v.lock { self.v.part = record::all().iter().any(|(i, k)| *k == sekisho::gate::Kind::Microphone && sekisho::win::devices::part(i)); } self.v.lock = new; self.v.early = new.is_none() && runs; } let l = self.v.lock.unwrap_or_default();
         // Closed again: nothing starts by itself when somebody opens it the next time.
         let can = self.v.can(0); if could && !can { self.v.live.armed = false; } if !can { self.v.live.fault = None; } self.tend();
         who::LISTEN.store(self.v.lock.is_none() || l[1].open, SeqCst); let open = self.v.open();
@@ -338,8 +357,8 @@ impl App {
             self.tip(); let left = l.iter().filter(|s| s.open).map(|s| s.left).min().unwrap_or(0); if left > 180 { self.warned = false; }
             if left <= 120 && !self.warned && (self.cam.is_some() || self.v.uses.iter().any(|u| u.to.is_none())) { self.warned = true; self.balloon(tr("The gate closes in 2 minutes"), tr("To go on, open it again in Sekisho. Nothing is cut off until then.")); }
         }
-        if open { self.strict(); }
-        if self.shelf.last.elapsed() > AWAY { if self.shelf.secret.is_some() && self.v.pics.stage != Stage::Change { self.shut(); } else if self.v.pics.stage == Stage::Shut && !self.v.pics.typed[0].is_empty() { self.v.pics.forget(); self.again(); } }
+        if open { self.strict(); } else if let Some(n) = self.out.take_if(|_| self.v.lock.is_some()) { self.v.say = fill!("Closed, because a program joined that you don't know: {name}", name = n); }
+        if self.shelf.last.elapsed() > AWAY { if self.shelf.secret.is_some() { self.shut(); } else if self.v.pics.stage == Stage::Shut && !self.v.pics.typed[0].is_empty() { self.v.pics.forget(); self.again(); } }
         // Only the corner was left of it, and that isn't needed any more.
         if !open && unsafe { IsWindowVisible(self.h) } == 0 { unsafe { PostMessageW(self.h, WM_CLOSE, 1, 0); } }
         if self.seen() != seen || self.minute != unix() / 60 { self.minute = unix() / 60; self.again(); }
@@ -352,14 +371,15 @@ impl App {
         let (new, went) = store::join(&mut self.v.uses, &here, unix());
         for h in new.iter().filter(|h| !self.v.set.knows(&h.path)) {
             let what = match (h.camera, h.microphone) { (true, true) => fill!("{name} uses the camera and microphone now.", name = h.name), (true, _) => fill!("{name} uses the camera now.", name = h.name), _ => fill!("{name} uses the microphone now.", name = h.name) };
-            if !self.v.set.strict { self.balloon(tr("A program you don't know"), &what); }
+            if !self.v.set.strict { self.balloon(tr("A program you don't know"), &format!("{what}\n{}", page::shown(&h.path))); }
         }
         self.strict();
-        if went { let n = self.v.uses.len().saturating_sub(400); self.v.uses.drain(..n); store::save("used.txt", &store::lines(&self.v.uses)); } self.again();
+        self.v.blind = who::blind(); if went || !new.is_empty() { let n = self.v.uses.len().saturating_sub(400); self.v.uses.drain(..n); store::save("used.txt", &store::lines(&self.v.uses)); } self.again();
     }
 
     /// Asked at every look and not only when somebody comes: nobody gets in by going and coming back.
-    fn strict(&mut self) { if let Some(n) = store::stranger(&self.v.set, &self.v.uses) { close(true, true); let s = fill!("Closed, because a program joined that you don't know: {name}", name = n); if self.v.say != s { self.balloon(tr("The gate was closed"), &fill!("{name} used it, and you don't know it.", name = n)); self.v.say = s; } } }
+    /// That it is closed is only said once the gate says so.
+    fn strict(&mut self) { if let Some(n) = store::stranger(&self.v.set, &self.v.uses) { close(true, true); if self.out.as_ref() != Some(&n) { self.balloon(tr("The gate is closing"), &fill!("{name} used it, and you don't know it.", name = n)); self.v.say = fill!("Closing, because a program joined that you don't know: {name}", name = n); self.out = Some(n); } } }
 
     // ---- the corner of the screen ----
     fn note(&self, flags: u32) -> NOTIFYICONDATAW { unsafe { let mut n: NOTIFYICONDATAW = std::mem::zeroed(); n.cbSize = size_of::<NOTIFYICONDATAW>() as u32; n.hWnd = self.h; n.uID = 1; n.uFlags = flags; n.uCallbackMessage = WM_TRAY; n.hIcon = self.icon; n } }
@@ -387,6 +407,8 @@ fn ime(h: HWND, on: bool) { use windows_sys::Win32::UI::Input::Ime::*; unsafe { 
 fn held(k: u16) -> bool { unsafe { GetKeyState(k as i32) < 0 } }
 fn lo(l: LPARAM) -> i32 { l as i16 as i32 } fn hi(l: LPARAM) -> i32 { (l >> 16) as i16 as i32 }
 unsafe fn show(h: HWND) { if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); } else { ShowWindow(h, SW_SHOW); } SetForegroundWindow(h); }
+/// Now, or as soon as the window is done with what it does.
+fn shut() { if with(App::shut).is_none() { post(WM_SHUT); } }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if matches!(m, WM_KEYDOWN | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_MOUSEWHEEL | WM_CHAR) || (m == access::WM_ACCESS && w != access::LOOK) { with(|a| a.shelf.last = Instant::now()); }
     match m {
@@ -432,7 +454,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }); if c.is_none() { access::looked(None); } if let Some(Some(c)) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         WM_LOCK => { with(App::heard); return 0; } WM_WHO => { with(App::who); return 0; } WM_FRAME => { if with(App::frame).is_none() { FRAME.store(false, SeqCst); } return 0; } WM_TIMER => { with(match w { 2 => App::film, 3 => App::glide, _ => App::tick }); return 0; } WM_PICS => { if with(App::done).is_none() { post(WM_PICS); } return 0; } WM_PLAY => { with(App::film); return 0; }
         // Windows was locked, or the PC goes to sleep.
-        0x2b1 if w == 7 => { with(App::shut); return 0; } WM_POWERBROADCAST if w == 4 => { with(App::shut); }
+        0x2b1 if w == 7 => { shut(); return 0; } WM_POWERBROADCAST if w == 4 => shut(), WM_SHUT => { shut(); return 0; }
         WM_ASKED => { with(|a| { a.v.asking = false; a.v.say = std::mem::take(&mut *lock(&ASKED)); if !a.v.say.is_empty() && !a.v.can(0) { a.v.live.armed = false; } a.again(); }); return 0; }
         WM_SHOW => { show(h); return 0; }
         WM_ENDSESSION if w != 0 => { with(App::let_go); problems::finish(); }
@@ -445,8 +467,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_DPICHANGED => { with(|a| a.c.set_scale((w & 0xffff) as f32 / 96.0)); let r = &*(l as *const RECT); SetWindowPos(h, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE); return 0; }
         WM_GETMINMAXINFO => { let d = GetDpiForWindow(h) as i32; (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 760 * d / 96, y: 560 * d / 96 }; return 0; }
         // While it is open somebody has to keep an eye on it: then only the window goes, and the sign in the corner stays.
-        WM_CLOSE => { if w == 0 && with(|a| a.v.open()).unwrap_or(false) { ShowWindow(h, SW_HIDE); with(App::dark); with(App::shut); return 0; } DestroyWindow(h); return 0; }
-        WM_DESTROY => { access::close(h); with(|a| { a.shelf.film = None; a.shelf.secret = None; a.let_go(); if a.tray { a.sign(false); } let t = unix(); for u in &mut a.v.uses { u.to.get_or_insert(t); } store::save("used.txt", &store::lines(&a.v.uses)); }); PostQuitMessage(0); return 0; }
+        WM_CLOSE => { if w == 0 && with(|a| a.v.open()).unwrap_or(false) { ShowWindow(h, SW_HIDE); with(App::dark); shut(); return 0; } DestroyWindow(h); return 0; }
+        WM_DESTROY => { access::close(h); with(|a| { a.shelf.film = None; a.shelf.secret = None; a.let_go(); if a.tray { a.sign(false); } if a.v.open() && a.v.set.strict { service::close(true, true); } let t = unix(); for u in &mut a.v.uses { u.to.get_or_insert(t); } store::save("used.txt", &store::lines(&a.v.uses)); }); PostQuitMessage(0); return 0; }
         _ => {}
     }
     DefWindowProcW(h, m, w, l)
@@ -454,7 +476,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 
 fn main() { unsafe {
     // The setup and the uninstaller are this same program, and so is their part with Windows' yes.
-    let args: Vec<String> = std::env::args().skip(1).collect(); if let Some(c) = install::from_args(&args) { std::process::exit(c as i32); }
+    // It may lie among downloads, where anybody can put a file beside it: from now on Windows looks for its parts in System32 only.
+    let args: Vec<String> = std::env::args().skip(1).collect(); SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32); if let Some(c) = install::from_args(&args) { std::process::exit(c as i32); }
     if let Some(w) = std::env::current_exe().ok().and_then(|e| install::way(&args, &e)) { std::process::exit(setup_window::run(w, args.iter().any(|a| a == "--quiet")) as i32); }
     // One is enough: a second start brings the first to the front.
     let (n, c) = (wide("Local\\SekishoWindow"), wide(CLASS)); let one = CreateMutexW(null(), 0, n.as_ptr()); if !one.is_null() && GetLastError() == ERROR_ALREADY_EXISTS { let h = FindWindowW(c.as_ptr(), null()); if !h.is_null() { let mut p = 0; GetWindowThreadProcessId(h, &mut p); AllowSetForegroundWindow(p); PostMessageW(h, WM_SHOW, 0, 0); } return; }
@@ -466,7 +489,7 @@ fn main() { unsafe {
     WINDOW.store(h as isize, SeqCst); let mut v = View::new(here); v.set = store::Set::read(&store::load("settings.txt")); choose(v.set.lang); v.uses = store::uses(&store::load("used.txt")); v.past = record::past();
     // Never with an administrator's rights: then somebody else could lead the file elsewhere.
     if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|_| !sekisho::win::with_rights()) { if problems::start(&std::path::Path::new(&d).join("Sekisho").join("Problems")) { v.say = tr("Sekisho ended without closing the last time. Settings, Problems shows what is known about it.").into(); } } v.trouble = page::trouble::ask();
-    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None, drag: None, rolls: None, under: false, shelf: Shelf { keep: None, file: None, sure: false, secret: None, fresh: None, film: None, turn: 0, last: Instant::now(), back: 0, half: 0, enter: false, band: None, entered: None, torn: false, ime: false } }; a.look(); a.find(); APP.with(|x| *x.borrow_mut() = Some(a));
+    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, out: None, sought: Instant::now(), minute: 0, cam: None, ending: false, pic: None, due: None, flash: None, drag: None, rolls: None, under: false, shelf: Shelf { keep: None, file: None, sure: false, secret: None, fresh: None, film: None, turn: 0, last: Instant::now(), back: 0, half: 0, enter: false, band: None, entered: None, torn: false, ime: false } }; a.look(); a.find(); APP.with(|x| *x.borrow_mut() = Some(a));
     // The shadow and the round corners stay Windows' own.
     let e = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }; DwmExtendFrameIntoClientArea(h, &e); SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER); ShowWindow(h, SW_SHOW);
     ime(h, false); windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(h, 0); keep_asking(); who::watch(|| post(WM_WHO));
