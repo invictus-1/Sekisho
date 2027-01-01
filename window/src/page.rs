@@ -119,7 +119,7 @@ fn top(p: &mut Pen) {
 }
 /// 0 fine, 1 look here, 2 not known yet. And in words, also for the sign in the corner.
 pub fn state(v: &View) -> (u8, String) {
-    let Some(l) = v.lock else { if v.live.on && v.live.told.frame.is_some() { return (1, "The camera is on for you. The gate isn't running".into()); } return if v.early { (2, "Asking the gate".into()) } else { (1, "The gate isn't running. Nothing is protected".into()) } };
+    let Some(l) = v.lock else { if v.live.on && v.live.told.frame.is_some() { return (1, match (v.live.long.is_some(), v.live.told.sound) { (true, true) => "Recording with sound. The gate isn't running", (true, _) => "Recording without sound. The gate isn't running", _ => "The camera is on for you. The gate isn't running" }.into()); } return if v.early { (2, "Asking the gate".into()) } else { (1, "The gate isn't running. Nothing is protected".into()) } };
     if let Some(k) = (0..2).find(|k| !l[*k].open && l[*k].on > 0) { return (1, format!("The {} won't go off", ["camera", "microphone"][k])); }
     let live = v.live.on && v.live.told.frame.is_some(); if live {
         let other = v.uses.iter().find(|u| u.to.is_none() && u.camera); if let Some(u) = other { return (1, format!("The camera is on for you, and {} uses it too", u.name)); }
@@ -262,7 +262,7 @@ fn camera(p: &mut Pen, r: R, pic: &mut Option<R>) -> i32 {
     let b = R::new(cx - big / 2, cy - big / 2, big, big); let hot = ready && p.hot(&Act::Shoot); p.c.round(b, 37.0, if ready { t.ink } else { t.line }); let e = p.p(4.0); p.c.round(b.inset(e), 33.0, t.bg); let red = if !ready { t.raise } else if hot { blend(t.ink, t.acc, 30) } else { t.acc };
     if running { let q = p.p(23.0); p.c.round(b.inset(q), 6.0, red); } else { let q = p.p(9.0); p.c.round(b.inset(q), 28.0, red); } p.ring(b, &Act::Shoot);
     let name = match (running, l.count.is_some(), l.video) { (true, ..) => "Stop recording", (_, true, _) => "Stop the timer", (_, _, true) => "Record", _ => "Take a photo" }; p.add(b, Act::Shoot, Role::Button, name).dead = !ready;
-    if l.on && !running { let w = p.c.width(BODY, "Turn off") + p.p(30.0); if box_.right() - w > cx + big / 2 + p.p(110.0) { p.button(box_.right(), cy - p.p(17.0), "Turn off", "the camera", false, false, Act::Dark); } }
+    if l.on && !running { let w = p.c.width(BODY, "Turn off") + p.p(30.0); if box_.right() - w > cx + big / 2 + p.p(110.0) { p.button(box_.right(), cy - p.p(17.0), "Turn off", "", false, false, Act::Dark); if let Some(i) = p.items.last_mut() { i.name = "Turn off the camera".into(); } } }
     // How it is taken.
     let s = if wide { R::new(box_.right() + gap + p.p(4.0), r.y, side - p.p(4.0), 0) } else { R::new(r.x, foot + bar + p.p(4.0), r.w, 0) }; let mut y = s.y; let h = p.p(46.0);
     let told = |v: &View| !v.live.told.sizes.is_empty() && v.live.on;
@@ -274,7 +274,7 @@ fn camera(p: &mut Pen, r: R, pic: &mut Option<R>) -> i32 {
     y = setting(p, R::new(s.x, y, s.w, h), "Timer", &timer(v.set.timer), Menu::Timer, running); y = switch(p, R::new(s.x, y, s.w, h), "Grid", v.set.grid, Act::Grid, false); y = switch(p, R::new(s.x, y, s.w, h), "Mirror, only on screen", v.set.mirror, Act::Mirror, false); y += p.p(14.0);
     if let Some(f) = l.told.fault.filter(|_| l.on) { y += p.c.words(BODY, R::new(s.x, y, s.w, 0), t.acc, 21.0, f) + p.p(10.0); }
     else if let Some((_, f)) = &l.told.saved { p.c.text(SMALL, R::new(s.x, y, s.w, p.p(20.0)), t.mut_, "Saved"); let n = f.file_name().unwrap_or_default().to_string_lossy().to_string(); fit_(p, BODY, R::new(s.x, y + p.p(20.0), s.w, p.p(24.0)), t.ink, &n); y += p.p(56.0); }
-    let w = p.c.width(BODY, "Show folder") + p.p(30.0); p.button(s.x + w, y, "Show folder", "with the pictures", false, false, Act::Folder); y += p.p(35.0); y.max(foot + bar - p.p(16.0))
+    let w = p.c.width(BODY, "Show folder") + p.p(30.0); p.button(s.x + w, y, "Show folder", "", false, false, Act::Folder); if let Some(i) = p.items.last_mut() { i.name = "Show folder with the pictures".into(); } y += p.p(35.0); y.max(foot + bar - p.p(16.0))
 }
 /// The picture and what lies on it. Drawn alone, too, thirty times a second.
 pub fn picture(c: &mut Canvas, v: &View, q: R) {
@@ -369,7 +369,7 @@ pub fn tree(c: &mut Canvas, v: &View, items: &[Item]) -> Tree {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     fn utc(at: u64) -> [u32; 5] { [2027, 1, (at / 86_400 % 28 + 1) as u32, (at / 3600 % 24) as u32, (at / 60 % 60) as u32] }
     const NOW: u64 = 10 * 86_400 + 14 * 3600 + 28 * 60;

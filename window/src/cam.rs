@@ -266,6 +266,12 @@ mod tests {
         // Left half black, right half white: shown smaller, larger, and mirrored.
         let (w, h) = (64, 32); let mut b = vec![16u8; w * h]; for r in b.chunks_mut(w) { r[w / 2..].fill(235); } b.extend(vec![128; w * h / 2]); let f = Frame { w, h, b, hd: true, full: false }; for (x, y) in [(16, 8), (64, 32), (200, 100), (7, 3)] { let p = f.shown(x, y, false); assert_eq!((p.len(), p[0], p[x - 1]), (x * y, 0xff00_0000, 0xffff_ffff)); let p = f.shown(x, y, true); assert_eq!((p[0], p[x - 1]), (0xffff_ffff, 0xff00_0000)); } assert!(f.shown(0, 5, false).is_empty());
     }
+    /// By hand: cargo test --release --offline cost -- --ignored --nocapture
+    #[test] #[ignore] fn cost() {
+        let f = Frame { w: 1920, h: 1080, b: vec![90; 1920 * 1080 * 3 / 2], hd: true, full: false }; let ms = |n: &str, g: &mut dyn FnMut()| { let t = Instant::now(); for _ in 0..60 { g(); } println!("{n}: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 60.0); };
+        ms("shown 800x450", &mut || { std::hint::black_box(f.shown(800, 450, true)); }); ms("shown 1400x790", &mut || { std::hint::black_box(f.shown(1400, 790, true)); }); ms("copied", &mut || { std::hint::black_box(f.b.clone()); }); ms("the made-up scene's copy", &mut || { std::hint::black_box(crate::made::scene(1280, 720)); });
+        let mut v = crate::page::tests::made_up(true); v.live.on = true; v.live.told.frame = Some(Arc::new(f.clone())); let mut c = crate::gfx::Canvas::new(1.0); c.resize(1280, 800); let q = crate::gfx::R::new(176, 64, 800, 450); ms("drawn alone", &mut || crate::page::picture(&mut c, &v, q)); ms("whole page", &mut || { crate::page::draw(&mut c, &v); });
+    }
     #[test] fn chooses_and_names() {
         let s = |w, h, fps| Size { w, h, fps }; let all = [s(3840, 2160, 30), s(1920, 1080, 60), s(1920, 1080, 30), s(1920, 1080, 5), s(1280, 720, 30)]; assert_eq!(best(&all, Size::default()), Some(s(1920, 1080, 30))); assert_eq!(best(&all, s(3840, 2160, 30)), Some(s(3840, 2160, 30))); assert_eq!(best(&[s(1920, 1080, 5), s(1280, 720, 30)], Size::default()), Some(s(1280, 720, 30))); assert_eq!(best(&[s(4000, 3000, 10)], Size::default()), Some(s(4000, 3000, 10))); assert_eq!(best(&[], Size::default()), None);
         assert_eq!((hole(0, 0), hole(0, 100_000), hole(0, 1_500_000), hole(48_000, 10_000_000), hole(50_000, 10_000_000)), (0, 0, 7200, 0, 0));

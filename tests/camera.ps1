@@ -42,11 +42,11 @@ Start-Sleep 1; $p.Refresh(); $a = $p.TotalProcessorTime.TotalMilliseconds; $gd =
 
 # The gate closes in the middle of a recording.
 $null = Press 'Record'; $null = Until 8 { Says 'Recording without sound' }; Start-Sleep 2; & $G close | Out-Null; Check 'the gate closes: dark at once' (Until 6 { -not (Lit) -and (Says 'The camera is off') }); Check 'and the video so far is whole' ((Until 12 { (Files mp4).Count -eq 2 }) -and (Whole (Files mp4)[1]))
-& $G open camera 5 | Out-Null; Check 'opened by somebody else it stays dark' ((Until 10 { Says 'The camera is open' }) -and -not (Lit) -and (Dead 'Record')); Shot 'dark'; Check 'until it is turned on' ((Press 'Turn on') -and (Until 15 { Lit })); Check 'and off again' ((Press 'Turn off') -and (Until 6 { -not (Lit) }))
+& $G open camera 5 | Out-Null; Check 'opened by somebody else it stays dark' ((Until 10 { Says 'The camera is open' }) -and -not (Lit) -and (Dead 'Record')); Shot 'dark'; Check 'until it is turned on' ((Press 'Turn on') -and (Until 15 { Lit })); Check 'and off again' ((Press 'Turn off the camera') -and (Until 6 { -not (Lit) }))
 $null = Press 'Turn on'; $null = Until 15 { Lit }; $null = [W]::PostMessage((Win), 0x10, 0, 0); $null = Until 5 { -not [W]::IsWindowVisible((Win)) }; Start-Sleep 1; $q = Start-Process $exe -PassThru; Check 'closed by its cross it is dark when it comes back' ((Until 8 { [W]::IsWindowVisible((Win)) }) -and (Until 4 { Says 'The camera is open' }) -and -not (Lit))
 
 # Without the gate, and ended in the middle of a recording with sound.
-& $G uninstall | Out-Null; Check 'without the gate it says so' (Until 15 { Says "The camera isn't protected" }); $null = Press 'Turn on'; Check 'and still shows a picture' (Until 15 { Lit }); Check 'with sound' ((Press 'Record') -and (Until 8 { Says 'Recording with sound' })); Start-Sleep 2
+& $G uninstall | Out-Null; Check 'without the gate it says so' (Until 15 { Says "The camera isn't protected" }); $null = Press 'Turn on'; Check 'and still shows a picture' (Until 15 { Lit }); Check 'with sound' ((Press 'Record') -and (Until 8 { Says 'Recording with sound*' })); Start-Sleep 2
 $null = [W]::PostMessage((Win), 0x10, 0, 0); Check 'ended while it records' (Until 15 { $p.HasExited }); $f = Files mp4; Check 'the video is whole all the same, with sound' ($f.Count -eq 3 -and (Whole $f[2]) -and [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($f[2].FullName)).Contains('mp4a')) $f.Count
 Check 'nothing unfinished is left' (-not (Get-ChildItem $pics -Filter 'unfinished*' -EA 0)); Stop-Process -Id $cam.Id -Force -EA 0
 "$script:bad bad, $([int]$clock.Elapsed.TotalSeconds) s"; exit [int]($script:bad -gt 0)

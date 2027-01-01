@@ -4,6 +4,8 @@
 #![allow(clippy::missing_safety_doc)]
 use crate::path; use std::{sync::{atomic::*, Mutex}, time::{Duration, Instant}};
 use windows::{core::*, Win32::{Foundation::S_OK, Media::MediaFoundation::*, System::Com::StructuredStorage::PROPVARIANT}};
+/// What build.ps1 looks for, so that this never gets out. A short name alone the compiler takes apart, and what nobody uses the linker leaves out.
+static MARK: [u8; 46] = *b"SEKISHO-HAS-THE-MADE-UP-CAMERA-OF-THE-TESTS-IN";
 const NONE: GUID = GUID::zeroed();
 #[implement(IMFMediaStream)]
 struct Stream { q: IMFMediaEventQueue, d: IMFStreamDescriptor, parent: Mutex<Option<IMFMediaSource>>, n: AtomicU32, size: Mutex<(usize, usize)>, still: Mutex<Vec<u8>>, t0: Instant }
@@ -40,6 +42,7 @@ impl IMFMediaSource_Impl for Source_Impl {
     fn Shutdown(&self) -> Result<()> { unsafe { *self.s.parent.lock().unwrap() = None; let _ = self.s.q.Shutdown(); let _ = self.q.Shutdown(); Ok(()) } }
 }
 pub unsafe fn source() -> Result<IMFMediaSource> {
+    std::hint::black_box(&MARK);
     let kind = |w: u64, h: u64| -> Result<IMFMediaType> { let t = MFCreateMediaType()?; t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?; t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?; t.SetUINT64(&MF_MT_FRAME_SIZE, w << 32 | h)?; t.SetUINT64(&MF_MT_FRAME_RATE, 30 << 32 | 1)?; t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?; t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?; t.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?; t.SetUINT32(&MF_MT_DEFAULT_STRIDE, w as u32)?; t.SetUINT32(&MF_MT_YUV_MATRIX, 1)?; Ok(t) };
     let (a, b) = (kind(1280, 720)?, kind(640, 360)?); let d = MFCreateStreamDescriptor(0, &[Some(a.clone()), Some(b)])?; d.GetMediaTypeHandler()?.SetCurrentMediaType(&a)?; let pd = MFCreatePresentationDescriptor(Some(&[Some(d.clone())]))?; pd.SelectStream(0)?;
     let s = ComObject::new(Stream { q: MFCreateEventQueue()?, d, parent: Mutex::new(None), n: AtomicU32::new(0), size: Mutex::new((1280, 720)), still: Mutex::new(vec![]), t0: Instant::now() }); Ok(Source { q: MFCreateEventQueue()?, pd, s, seen: AtomicBool::new(false) }.into())
