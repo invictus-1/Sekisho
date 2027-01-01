@@ -25,7 +25,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_el
 
 struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** The minute last drawn. */ minute: u64, cam: Option<Cam>, /** It was told to let go. */ ending: bool, /** Where the live picture stands. */ pic: Option<R>, /** When the timer takes the picture, and how long the screen flashes. */ due: Option<Instant>, flash: Option<Instant>, /** The slider the mouse holds. */ drag: Option<(Act, R)>, shelf: Shelf }
 /// The locked pictures, as far as the page doesn't show it.
-struct Shelf { keep: Option<Keep>, file: Option<KeyFile>, /** New ones may be locked with it: nobody changed it, as far as is known. */ sure: bool, /** Only while it is open. */ secret: Option<Arc<Secret>>, /** Made, and not written down yet. */ fresh: Option<(KeyFile, Arc<Secret>)>, film: Option<Player>, turn: u32, /** When somebody last did something here. */ last: Instant, /** How far down the page was before one was shown large. */ back: i32, /** The first half of a sign that comes in two. */ half: u16 }
+struct Shelf { keep: Option<Keep>, file: Option<KeyFile>, /** New ones may be locked with it: nobody changed it, as far as is known. */ sure: bool, /** Only while it is open. */ secret: Option<Arc<Secret>>, /** Made, and not written down yet. */ fresh: Option<(KeyFile, Arc<Secret>)>, film: Option<Player>, turn: u32, /** When somebody last did something here. */ last: Instant, /** How far down the page was before one was shown large. */ back: i32, /** The first half of a sign that comes in two. */ half: u16, /** Enter came while the word before it was still being tried. */ enter: bool }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
 
@@ -87,7 +87,7 @@ impl App {
             Act::Forget(p) => { self.v.set.known.retain(|k| *k != p); self.keep(); }
             Act::Look(l) => { self.v.set.look = l; self.look(); self.keep(); }
             Act::Locked => { self.v.set.locked ^= true; self.keep(); }
-            Act::Go => self.go(), Act::Cancel => { self.shelf.fresh = None; self.shelf.turn += 1; let p = &mut self.v.pics; p.forget(); p.busy = false; p.note.clear(); p.stage = if self.shelf.secret.is_some() { Stage::Open } else { Stage::New }; }
+            Act::Go => self.go(), Act::Bare => { self.v.pics.bare ^= true; if matches!(self.v.pics.stage, Stage::New | Stage::Shut | Stage::Change) { self.v.focus = Some(Act::Field(Field::Word)); } } Act::Cancel => { self.shelf.fresh = None; self.shelf.turn += 1; let p = &mut self.v.pics; p.forget(); p.busy = false; p.note.clear(); p.stage = if self.shelf.secret.is_some() { Stage::Open } else { Stage::New }; }
             Act::Change => { self.v.pics.note.clear(); self.v.pics.stage = Stage::Change; self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); }
             Act::LockNow => self.shut(), Act::See(i) => { if self.v.pics.view.is_none() { self.shelf.back = self.v.scroll; } self.see(i); }
             Act::Step(back) => if let Some(i) = self.v.pics.beside(back) { self.see(i); },
@@ -112,9 +112,11 @@ impl App {
     /// What there is, anew.
     fn fill(&mut self) { let Some(d) = cam::folder().map(|d| shelf::dir(&d)) else { return }; match self.shelf.secret.clone() { Some(s) => { self.v.pics.busy = self.v.pics.list.is_empty(); work(self.shelf.turn, move || { let (v, bad) = shelf::list(&d, &s); Done::List(v, bad) }); } None => self.v.pics.count = shelf::count(&d) } }
     /// Everything that was open is forgotten.
-    fn shut(&mut self) { if self.shelf.secret.is_none() && self.shelf.fresh.is_none() { return; } self.shelf.film = None; self.shelf.secret = None; self.shelf.fresh = None; self.shelf.turn += 1; self.v.pics.shut(); if self.shelf.file.is_none() && self.v.pics.stage == Stage::Shut { self.v.pics.stage = Stage::New; } if self.v.page == Page::Pics { self.c.pixels().fill(0); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); self.again(); }
+    fn shut(&mut self) { if self.shelf.secret.is_none() && self.shelf.fresh.is_none() { return; } self.shelf.film = None; self.shelf.secret = None; self.shelf.fresh = None; self.shelf.enter = false; self.shelf.turn += 1; self.v.pics.shut(); if self.shelf.file.is_none() && self.v.pics.stage == Stage::Shut { self.v.pics.stage = Stage::New; } if self.v.page == Page::Pics { self.c.pixels().fill(0); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); self.again(); }
     fn go(&mut self) {
-        if self.v.pics.busy { return; } self.v.pics.note.clear(); let word = self.v.pics.typed[0].clone();
+        if self.v.pics.busy { self.shelf.enter = self.v.pics.stage == Stage::Shut; return; } self.v.pics.note.clear();
+        // While one is being tried the next one can be typed: nothing of it gets lost.
+        let word = if self.v.pics.stage == Stage::Shut { std::mem::take(&mut self.v.pics.typed[0]) } else { self.v.pics.typed[0].clone() };
         match &self.v.pics.stage {
             Stage::New | Stage::Change => {
                 if word.chars().count() < seal::SHORTEST { self.v.pics.note = format!("It needs at least {} characters. A few words in a row are good, and easy to keep in mind.", seal::SHORTEST); return; } if word != self.v.pics.typed[1] { self.v.pics.note = "The two are not the same.".into(); return; }
@@ -134,9 +136,9 @@ impl App {
         let all = std::mem::take(&mut *lock(&DONE)); for (turn, d) in all { if turn != self.shelf.turn { continue; } self.v.pics.busy = false; match d {
             Done::Fresh(Ok((k, s, r))) => { self.shelf.fresh = Some((k, s)); self.v.pics.forget(); self.v.pics.stage = Stage::Show(r); self.v.focus = Some(Act::Field(Field::Back)); }
             Done::Fresh(Err(e)) | Done::In(Err(e)) => self.v.pics.note = e,
-            Done::In(Ok(None)) => { self.v.pics.forget(); self.v.pics.note = "That opens nothing. Capital and small letters count.".into(); }
+            Done::In(Ok(None)) => { self.v.pics.note = "That opens nothing. Capital and small letters count.".into(); if std::mem::take(&mut self.shelf.enter) && !self.v.pics.typed[0].is_empty() { self.go(); } }
             Done::In(Ok(Some((k, s, bad)))) => {
-                self.v.pics.forget(); self.shelf.secret = Some(s); self.shelf.last = Instant::now();
+                self.v.pics.forget(); self.shelf.enter = false; self.shelf.secret = Some(s); self.shelf.last = Instant::now();
                 // Both copies as they should be. If none is, only a new password makes a whole one again.
                 if bad { self.shelf.sure = false; self.v.pics.stage = Stage::Change; self.v.pics.note = "Something changed the key file. Your pictures are still there. Choose a password anew, so that the file is whole again.".into(); self.v.focus = Some(Act::Field(Field::Word)); } else { if let Some(o) = self.shelf.keep.as_ref().filter(|o| o.at.iter().any(|p| std::fs::read_to_string(p).ok().and_then(|s| KeyFile::read(&s).ok()).as_ref() != Some(&k))) { if let Err(e) = o.write(&k) { self.v.pics.note = e; } } self.shelf.sure = true; self.v.pics.stage = Stage::Open; self.v.focus = None; self.v.keys = false; }
                 self.shelf.file = Some(k); self.fill();
@@ -158,9 +160,13 @@ impl App {
         for (i, w, h) in need { if let (Some(h), Some(s)) = (h, p.list.get(*i)) { p.small.insert(*i, (*w, Rc::new(shelf::decode(&s.front.thumb, *w, *h).unwrap_or_else(|_| none())))); } }
         if let [(i, w, None), (_, h, None)] = need[..] { let Some(s) = p.list.get(i) else { return false }; let o = if s.front.video { shelf::decode(&s.front.thumb, w, h).ok() } else { self.shelf.secret.as_ref().and_then(|k| shelf::bytes(&s.path, k).ok()).and_then(|b| shelf::decode(&b, w, h).ok()) }; if o.is_none() && !s.front.video { p.note = "It was damaged or changed, and can't be shown.".into(); } p.big = Some((i, w, h, Rc::new(o.unwrap_or_else(none)))); } true
     }
+    /// Asked at every key and whenever the window comes to the front: it can be switched on anywhere.
+    fn caps(&mut self) { let on = unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0; if on != self.v.pics.caps { self.v.pics.caps = on; self.again(); } }
+    /// Nothing can be typed now.
+    fn held(&self) -> bool { self.v.pics.busy && self.v.pics.stage != Stage::Shut }
     /// One more letter into the field that the keyboard stands in.
     fn letter(&mut self, c: u16) {
-        let Some(Act::Field(f)) = self.v.focus else { return }; if self.v.pics.busy || !self.items.iter().any(|i| i.act == Act::Field(f)) { return; } let s = &mut self.v.pics.typed[f as usize]; let half = std::mem::take(&mut self.shelf.half);
+        let Some(Act::Field(f)) = self.v.focus else { return }; if self.held() || !self.items.iter().any(|i| i.act == Act::Field(f)) { return; } let s = &mut self.v.pics.typed[f as usize]; let half = std::mem::take(&mut self.shelf.half);
         match c { 8 => { s.pop(); } 0x7f => s.clear(), 22 => { let t = unsafe { pasted(self.h) }; s.extend(t.trim_matches(['\r', '\n']).chars().filter(|c| !c.is_control())); } c if c < 32 => return, c if (0xd800..0xdc00).contains(&c) => { self.shelf.half = c; return; } c => for o in char::decode_utf16([half, c].into_iter().filter(|c| *c != 0)).flatten() { s.push(o); } }
         // Long enough for every sentence, and never endless.
         while s.chars().count() > 200 { s.pop(); } self.again();
@@ -303,7 +309,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_CAPTURECHANGED => { with(|a| a.drag = None); return 0; }
         WM_LBUTTONUP => { if with(|a| a.drag.take().is_some()).unwrap_or(false) { ReleaseCapture(); return 0; } let c = with(|a| { a.v.keys = false; let x = a.at(lo(l), hi(l)).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         WM_MOUSEWHEEL => { with(|a| { if a.v.menu.is_none() { let d = (w >> 16) as i16 as i32 * a.c.px(100.0) / 120; a.v.scroll = (a.v.scroll - d).clamp(0, a.v.most); a.again(); } }); return 0; }
-        WM_KEYDOWN => { let c = with(|a| { let page = a.c.h - a.c.px(120.0); match w as u16 {
+        WM_KEYDOWN => { let c = with(|a| { a.caps(); let page = a.c.h - a.c.px(120.0); match w as u16 {
             VK_TAB => a.step(GetKeyState(VK_SHIFT as i32) < 0), VK_DOWN | VK_UP if a.v.menu.is_some() => a.step(w as u16 == VK_UP),
             // A space belongs to what is typed.
             VK_SPACE if matches!(a.v.focus, Some(Act::Field(_))) => {} VK_RETURN if matches!(a.v.focus, Some(Act::Field(_))) => return a.act(Act::Go),
@@ -318,7 +324,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             access::LOOK => { a.c.told = Some(vec![]); let d = page::draw(&mut a.c, &a.v); (a.items, a.pic) = (d.items, d.pic); let t = page::tree(&mut a.c, &a.v, &a.items); access::looked(Some(t)); None }
             access::PRESS | access::MORE => { let x = a.items.iter().find(|i| access::id(&i.act) == l as u64 && !i.dead).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }
             access::FOCUS => { if let Some(x) = a.items.iter().find(|i| access::id(&i.act) == l as u64).map(|i| i.act.clone()) { a.v.focus = Some(x); a.again(); } None }
-            access::WRITE => { let t = access::text(); let x = a.items.iter().find(|i| access::id(&i.act) == l as u64).map(|i| i.act.clone()); if let (Some(Act::Field(f)), false) = (&x, a.v.pics.busy) { a.v.pics.typed[*f as usize] = t.chars().filter(|c| !c.is_control()).take(200).collect::<String>().into(); a.v.focus = x; a.again(); return None; } if let (Some(Act::Seek), Ok(n), Some(f)) = (&x, t.trim().parse::<f64>(), &a.shelf.film) { f.go(f.time().1 * n / 100.0); a.film(); return None; } if let (Some(Act::Hand(k)), Ok(n)) = (x, t.trim().parse::<f32>()) { if let Some(o) = a.knob(k) { a.hand(k, Some(o.at(n / 100.0))); } } None } _ => None
+            access::WRITE => { let t = access::text(); let x = a.items.iter().find(|i| access::id(&i.act) == l as u64).map(|i| i.act.clone()); if let (Some(Act::Field(f)), false) = (&x, a.held()) { a.v.pics.typed[*f as usize] = t.chars().filter(|c| !c.is_control()).take(200).collect::<String>().into(); a.v.focus = x; a.again(); return None; } if let (Some(Act::Seek), Ok(n), Some(f)) = (&x, t.trim().parse::<f64>(), &a.shelf.film) { f.go(f.time().1 * n / 100.0); a.film(); return None; } if let (Some(Act::Hand(k)), Ok(n)) = (x, t.trim().parse::<f32>()) { if let Some(o) = a.knob(k) { a.hand(k, Some(o.at(n / 100.0))); } } None } _ => None
         }); if c.is_none() { access::looked(None); } if let Some(Some(c)) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         WM_LOCK => { with(App::heard); return 0; } WM_WHO => { with(App::who); return 0; } WM_FRAME => { if with(App::frame).is_none() { FRAME.store(false, SeqCst); } return 0; } WM_TIMER => { with(if w == 2 { App::film } else { App::tick }); return 0; } WM_PICS => { if with(App::done).is_none() { post(WM_PICS); } return 0; } WM_PLAY => { with(App::film); return 0; }
         // Windows was locked, or the PC goes to sleep.
@@ -327,7 +333,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_SHOW => { show(h); return 0; }
         WM_ENDSESSION if w != 0 => { with(App::let_go); }
         WM_TRAY => { if matches!(l as u32 & 0xffff, WM_LBUTTONUP | WM_RBUTTONUP | NIN_BALLOONUSERCLICK) { show(h); } return 0; }
-        WM_ACTIVATE => { access::front(); }
+        WM_ACTIVATE => { with(App::caps); access::front(); }
         WM_SETTINGCHANGE => { with(|a| { a.look(); a.again(); }); }
         WM_ERASEBKGND => return 1,
         WM_PAINT => { let mut p = std::mem::zeroed(); BeginPaint(h, &mut p); with(App::paint); EndPaint(h, &p); return 0; }
@@ -343,6 +349,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 
 fn main() { unsafe {
+    // The only things typed here are passwords and keys: as in every password field, each key is the letter on it, also with Japanese or Chinese input.
+    windows_sys::Win32::UI::Input::Ime::ImmDisableIME(0);
     // One is enough: a second start brings the first to the front.
     let (n, c) = (wide("Local\\SekishoWindow"), wide(CLASS)); let one = CreateMutexW(null(), 0, n.as_ptr()); if !one.is_null() && GetLastError() == ERROR_ALREADY_EXISTS { let h = FindWindowW(c.as_ptr(), null()); if !h.is_null() { let mut p = 0; GetWindowThreadProcessId(h, &mut p); AllowSetForegroundWindow(p); PostMessageW(h, WM_SHOW, 0, 0); } return; }
     let me = GetModuleHandleW(null()); let d = GetDpiForSystem() as i32; let big = icon(32 * d / 96); let small = icon(16 * d / 96);
@@ -351,7 +359,7 @@ fn main() { unsafe {
     // In the middle, and never larger than the screen.
     let (title, w, t) = (wide("Sekisho"), (1280 * d / 96).min(sw), (800 * d / 96).min(st)); let h = CreateWindowExW(0, c.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, s.left + (sw - w) / 2, s.top + (st - t) / 2, w, t, null_mut(), null_mut(), me, null()); if h.is_null() { return; }
     WINDOW.store(h as isize, SeqCst); let mut v = View::new(here); v.set = store::Set::read(&store::load("settings.txt")); v.uses = store::uses(&store::load("used.txt")); v.past = record::past();
-    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None, drag: None, shelf: Shelf { keep: None, file: None, sure: false, secret: None, fresh: None, film: None, turn: 0, last: Instant::now(), back: 0, half: 0 } }; a.look(); a.find(); APP.with(|x| *x.borrow_mut() = Some(a));
+    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None, drag: None, shelf: Shelf { keep: None, file: None, sure: false, secret: None, fresh: None, film: None, turn: 0, last: Instant::now(), back: 0, half: 0, enter: false } }; a.look(); a.find(); APP.with(|x| *x.borrow_mut() = Some(a));
     // The shadow and the round corners stay Windows' own.
     let e = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }; DwmExtendFrameIntoClientArea(h, &e); SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER); ShowWindow(h, SW_SHOW);
     windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(h, 0); keep_asking(); who::watch(|| post(WM_WHO));

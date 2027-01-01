@@ -10,14 +10,14 @@ pub enum Stage { /** There was never one. */ #[default] New, /** The recovery ke
 pub enum Field { Word, Again, Back }
 #[derive(Default)]
 pub struct Pics {
-    pub stage: Stage, /** What is being typed, of each field. */ pub typed: [Zeroizing<String>; 3], /** It works on it. */ pub busy: bool, /** What went wrong, or what was done. */ pub note: String,
+    pub stage: Stage, /** What is being typed, of each field. */ pub typed: [Zeroizing<String>; 3], /** What is typed can be read. */ pub bare: bool, /** Caps Lock is on. */ pub caps: bool, /** It works on it. */ pub busy: bool, /** What went wrong, or what was done. */ pub note: String,
     /** So many locked files there are. */ pub count: usize, pub list: Vec<Shot>, /** So many it can't open. */ pub bad: usize, /** The one that is shown large. */ pub view: Option<usize>, pub big: Option<(usize, i32, i32, Rc<Pic>)>, pub small: HashMap<usize, (i32, Rc<Pic>)>,
     /** Of the video: whether it plays, where it is, how long it is, and whether there is a picture of it. */ pub film: Option<(bool, f64, f64, bool)>,
 }
 impl Pics {
     /// Nothing that was open stays in memory.
     pub fn shut(&mut self) { self.stage = if matches!(self.stage, Stage::New | Stage::Broken(_)) { self.stage.clone() } else { Stage::Shut }; self.forget(); self.list.clear(); self.small.clear(); self.big = None; self.view = None; self.film = None; self.bad = 0; self.busy = false; self.note.clear(); }
-    pub fn forget(&mut self) { self.typed = Default::default(); }
+    pub fn forget(&mut self) { self.typed = Default::default(); self.bare = false; }
     /// The next one to look at.
     pub fn beside(&self, back: bool) -> Option<usize> { let i = self.view?; if back { i.checked_sub(1) } else { Some(i + 1).filter(|n| *n < self.list.len()) } }
     /// Those that have a place of their own on the page: of a burst only its first one, and how many it has.
@@ -29,7 +29,7 @@ fn time(s: f64) -> String { let s = s.max(0.0) as u64; if s >= 3600 { format!("{
 fn field(p: &mut Pen, x: i32, y: i32, w: i32, name: &str, f: Field) -> i32 {
     let (t, a) = (p.t, Act::Field(f)); let s = &p.v.pics.typed[f as usize]; let told = p.c.told.take(); p.c.text(SMALL, R::new(x, y, w, p.p(20.0)), t.mut_, name); let b = R::new(x, y + p.p(23.0), w, p.p(38.0)); let on = p.v.focus.as_ref() == Some(&a); p.c.boxed(b, 8.0, t.bg, if on { t.gold } else { t.line }, if on { 2.0 } else { 1.0 });
     // A password shows only how much was typed. Of a long one the end.
-    let show: String = if f == Field::Back { s.to_string() } else { "•".repeat(s.chars().count()) }; let room = w - p.p(28.0); let mut at = show.char_indices().map(|c| c.0).collect::<Vec<_>>().into_iter(); let mut cut = show.as_str(); while p.c.width(BODY, cut) > room { match at.next() { Some(i) => cut = &show[i..], None => break } }
+    let show: String = if f == Field::Back || p.v.pics.bare { s.to_string() } else { "•".repeat(s.chars().count()) }; let room = w - p.p(28.0); let mut at = show.char_indices().map(|c| c.0).collect::<Vec<_>>().into_iter(); let mut cut = show.as_str(); while p.c.width(BODY, cut) > room { match at.next() { Some(i) => cut = &show[i..], None => break } }
     let end = b.x + p.p(12.0) + if cut.is_empty() { 0 } else { p.c.text(BODY, R::new(b.x + p.p(12.0), b.y, room + p.p(4.0), b.h), t.ink, cut) }; if on { let k = p.p(1.5).max(1); p.c.fill(R::new(end + k, b.y + p.p(10.0), k, b.h - p.p(20.0)), t.ink); } p.c.told = told; p.add(b, a, Role::Edit, name); b.bottom() + p.p(14.0)
 }
 /// A box in the middle with a few words, fields and buttons.
@@ -46,13 +46,13 @@ fn buttons(p: &mut Pen, x: i32, y: i32, all: &[(&str, Act, bool)]) -> i32 { let 
 /// What has still to be made ready: which one, and how large. The one that is shown large has no second number.
 pub type Need = Vec<(usize, i32, Option<i32>)>;
 pub fn draw(p: &mut Pen, r: R, need: &mut Need, pic: &mut Option<R>) -> i32 {
-    let (v, t) = (p.v, p.t); let s = &v.pics; let note = s.note.clone();
+    let (v, t) = (p.v, p.t); let s = &v.pics; let note = s.note.clone(); let caps = if s.caps { "Caps Lock is on." } else { "" }; let bare = if s.bare { "Hide it" } else { "Show what I type" };
     match &s.stage {
         Stage::New | Stage::Change => {
             let new = s.stage == Stage::New; let y = head(p, r, if new { "Lock your pictures" } else { "Another password" }, if new { "From then on every new picture and video is locked before it reaches the drive." } else { "You get a new recovery key too. The old password and the old recovery key stop working here." });
             panel(p, r, y, |p, x, y, w, _| {
-                let mut y = y; if new { y = say(p, x, y, w, "Taking one never asks for the password. Only looking at them does.", t.mut_); } y = field(p, x, y, w, &format!("Password, at least {} characters", crate::seal::SHORTEST), Field::Word); y = field(p, x, y, w, "The same again", Field::Again) + p.p(4.0); y = say(p, x, y, w, &note, t.acc);
-                let word = if s.busy { "One moment" } else { "Go on" }; let b: Vec<_> = [(word, Act::Go, s.busy)].into_iter().chain((!new).then_some(("Cancel", Act::Cancel, s.busy))).collect(); y = buttons(p, x, y, &b); if new { y += p.p(16.0); y += p.c.words(SMALL, R::new(x, y, w, 0), t.mut_, 19.0, "Pictures you took before stay in the ordinary folder, as they are."); } y
+                let mut y = y; if new { y = say(p, x, y, w, "Taking one never asks for the password. Only looking at them does.", t.mut_); } y = field(p, x, y, w, &format!("Password, at least {} characters", crate::seal::SHORTEST), Field::Word); y = field(p, x, y, w, "The same again", Field::Again) + p.p(4.0); y = say(p, x, y, w, caps, t.ink); y = say(p, x, y, w, &note, t.acc);
+                let word = if s.busy { "One moment" } else { "Go on" }; let b: Vec<_> = [(word, Act::Go, s.busy)].into_iter().chain((!new).then_some(("Cancel", Act::Cancel, s.busy))).chain([(bare, Act::Bare, false)]).collect(); y = buttons(p, x, y, &b); if new { y += p.p(16.0); y += p.c.words(SMALL, R::new(x, y, w, 0), t.mut_, 19.0, "Pictures you took before stay in the ordinary folder, as they are."); } y
             })
         }
         Stage::Show(key) => {
@@ -62,7 +62,7 @@ pub fn draw(p: &mut Pen, r: R, need: &mut Need, pic: &mut Option<R>) -> i32 {
                 y = say(p, x, y, w, "It opens your pictures when you forget the password. Without both of them nobody can, and nobody can make you a new one.", t.mut_); y = field(p, x, y, w, "Type it here, from your paper", Field::Back) + p.p(4.0); y = say(p, x, y, w, &note, t.acc); buttons(p, x, y, &[("Lock from now on", Act::Go, s.busy), ("Cancel", Act::Cancel, s.busy)])
             })
         }
-        Stage::Shut => { let y = head(p, r, "Pictures", &if s.count == 0 { "Locked. There is nothing in it yet.".to_string() } else { format!("{}, locked.", many(s.count)) }); panel(p, r, y, |p, x, y, w, _| { let mut y = field(p, x, y, w, "Password or recovery key", Field::Word) + p.p(4.0); y = say(p, x, y, w, &note, t.acc); buttons(p, x, y, &[(if s.busy { "Opening" } else { "Open" }, Act::Go, s.busy)]) }) }
+        Stage::Shut => { let y = head(p, r, "Pictures", &if s.count == 0 { "Locked. There is nothing in it yet.".to_string() } else { format!("{}, locked.", many(s.count)) }); panel(p, r, y, |p, x, y, w, _| { let mut y = field(p, x, y, w, "Password or recovery key", Field::Word) + p.p(4.0); y = say(p, x, y, w, caps, t.ink); y = say(p, x, y, w, &note, t.acc); buttons(p, x, y, &[(if s.busy { "Opening" } else { "Open" }, Act::Go, s.busy), (bare, Act::Bare, false)]) }) }
         Stage::Broken(why) => { let y = head(p, r, "Pictures", "They can't be opened now."); panel(p, r, y, |p, x, y, w, _| say(p, x, y, w, &format!("{why} It is called key.txt and lies beside your locked pictures. Put it back from a copy of that folder, then start Sekisho again. Until then nothing new is saved, so that nothing lies there unlocked."), t.ink)) }
         Stage::Open => match s.view.filter(|i| *i < s.list.len()) { Some(i) => one(p, r, i, need, pic), None => grid(p, r, need) },
     }
