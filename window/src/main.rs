@@ -84,6 +84,8 @@ impl App {
         // One answer that is late says nothing: it may just be switching. Three in a row do.
         self.missed = if new.is_some() { 0 } else { self.missed + 1 }; if new.is_some() || self.missed >= 3 || service::number().is_none() { self.v.lock = new; self.v.early = false; } let l = self.v.lock.unwrap_or_default();
         who::LISTEN.store(self.v.lock.is_none() || l[1].open, SeqCst); let open = self.v.open();
+        // Only at the moment it goes off: whoever comes later counts again.
+        if before.is_none_or(|b| b[0].on > 0) && self.v.lock.is_some_and(|l| l[0].on == 0) && who::cut() { self.who(); }
         let how = |l: Option<[page::Stand; 2]>| l.map(|l| l.map(|s| (s.open, s.held, s.on))); if how(before) != how(self.v.lock) || self.v.page == Page::Past { self.v.past = record::past(); }
         if open && !was { self.warned = false; } if open != self.tray { self.sign(open); }
         if open {

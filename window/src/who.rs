@@ -12,6 +12,8 @@ static MICROPHONE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 pub static LISTEN: AtomicBool = AtomicBool::new(false);
 
 pub fn camera() -> Vec<u32> { let mut v: Vec<u32> = CAMERA.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().flat_map(|c| c.1.clone()).collect(); v.sort(); v.dedup(); v }
+/// Every camera went off. Windows says nothing then about who was cut off (seen with a real one), so they would stay for good. Was there anybody?
+pub fn cut() -> bool { CAMERA.lock().unwrap_or_else(|e| e.into_inner()).take().is_some_and(|c| c.values().any(|v| !v.is_empty())) }
 pub fn microphone() -> Vec<u32> { MICROPHONE.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
 #[implement(IMFSensorActivitiesReportCallback)]
@@ -64,6 +66,9 @@ fn says(path: &str) -> Option<String> { unsafe {
     let t = get(r"\VarFileInfo\Translation").filter(|t| t.len() >= 2).map_or((0x409, 0x4b0), |t| (t[0], t[1]));
     get(&format!(r"\StringFileInfo\{:04x}{:04x}\FileDescription", t.0, t.1)).map(|s| sekisho::win::text(s).chars().filter(|c| !odd(*c)).take(80).collect::<String>().trim().to_string())
 } }
+#[cfg(test)]
+#[test]
+fn cut_off_is_gone() { *CAMERA.lock().unwrap() = Some(HashMap::from([("a".into(), vec![7, 9]), ("b".into(), vec![7])])); assert_eq!(camera(), [7, 9]); assert!(cut()); assert!(camera().is_empty() && !cut()); }
 #[cfg(test)]
 #[test]
 fn knows_this_program() { let (p, n) = program(std::process::id()); assert!(p.to_lowercase().ends_with(".exe") && !n.is_empty()); assert!(odd('\u{202e}') && !odd('関')); assert_eq!(program(3).1, "Program 3"); assert_eq!(says(r"C:\Windows\System32\cmd.exe").as_deref(), Some("Windows Command Processor")); }

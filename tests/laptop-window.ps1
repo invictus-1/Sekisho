@@ -71,7 +71,7 @@ try {
   Check 'all off' (Until 5 { AllOff $ids }); Check 'the sound runs again' (SoundRuns); Check 'the window says closed' (Until 6 { Says 'Both gates are closed' })
   $s = Ended $c 20000 'camera.txt'; "     $s"; $t = Ended $m 15000 'microphone.txt'; "     $t"
   if(-not $Rehearse){ Check 'the camera program saw pictures and was cut off' ($s -match 'REFUSED after [1-9]') $s; Check 'the microphone program heard real sound and was cut off' ($t -match 'REFUSED after [1-9]' -and $t -match 'real sound: true') $t; $s = Look 2 'after'; Check 'a new program finds no camera' ($s -match 'REFUSED after 0') $s; $s = Hear 1 'after'; Check 'and no microphone' ($s -match 'REFUSED after 0') $s }
-  Check 'both are written down as gone' ((-not $Rehearse) -eq [bool]((Get-Content "$mine\used.txt" -Raw -EA 0) -match '(?s)test\.exe.*test\.exe'))
+  if(-not $Rehearse){ $null = Until 4 { (Get-Content "$mine\used.txt" -Raw -EA 0) -match '\tCamera test' }; $u = Get-Content "$mine\used.txt" -Raw -EA 0; Check 'both are written down as gone, before the window closes' ($u -match '\tc\tCamera test' -and $u -match '\tm\tMicrophone test') $u }
   '-- 4 a look around'
   Note 'Look around in the window if you like, for example at History. It is taken away in 90 seconds, or as soon as you close it.'
   $null = Until $(if($Rehearse){ 3 } else { 90 }) { (Win) -eq 0 }
