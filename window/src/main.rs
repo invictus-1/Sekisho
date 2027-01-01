@@ -4,7 +4,7 @@
 //! the person. It never goes online and keeps two small text files.
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
-#[allow(dead_code)] mod access; #[allow(dead_code)] mod cam; #[allow(dead_code)] mod hand; #[cfg(any(test, feature = "made-up"))] mod made; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; #[allow(dead_code)] mod folders; mod page; #[allow(dead_code)] mod play; #[allow(dead_code)] mod seal; #[allow(dead_code)] mod shelf; mod store; mod stream; mod theme; mod who;
+#[allow(dead_code)] mod access; #[allow(dead_code)] mod cam; #[allow(dead_code)] mod hand; #[cfg(any(test, feature = "made-up"))] mod made; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; #[allow(dead_code)] mod folders; mod install; mod page; mod setup_window; #[allow(dead_code)] mod play; #[allow(dead_code)] mod seal; #[allow(dead_code)] mod shelf; mod store; mod stream; mod theme; mod who;
 use cam::Cam; use gfx::{Canvas, R}; use page::{Act, Field, Form, Item, Menu, Mode, Page, Stage, View}; use play::Player; use seal::{Keep, KeyFile, Secret}; use shelf::Shot; use folders::Folders; use zeroize::Zeroizing; use sekisho::win::{pipe, record, service, setup, wide}; use std::{cell::RefCell, ptr::{null, null_mut}, rc::Rc, sync::{atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}, Arc, Mutex}, time::{Duration, Instant}}; use store::Look;
 use windows_sys::Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{Com::CoInitializeEx, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*, Time::*}, UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}};
 
@@ -82,7 +82,7 @@ impl App {
     fn act(&mut self, a: Act) -> Option<u32> {
         if !matches!(a, Act::Min | Act::Max | Act::Quit) { self.v.say.clear(); } if self.v.menu == Some(Menu::Pics) && a != Act::Away { self.v.menu = None; }
         match a {
-            Act::Min => return Some(SC_MINIMIZE), Act::Max => return Some(if self.v.big { SC_RESTORE } else { SC_MAXIMIZE }), Act::Quit => return Some(SC_CLOSE),
+            Act::Set(_) => {} Act::Min => return Some(SC_MINIMIZE), Act::Max => return Some(if self.v.big { SC_RESTORE } else { SC_MAXIMIZE }), Act::Quit => return Some(SC_CLOSE),
             // Pictures always shows the list. Pressed once more there, it goes up to the first one.
             Act::Page(p) => { if p == Page::Pics { if self.v.pics.view.is_some() { self.act(Act::All); } if self.v.pics.asks() { self.act(Act::Cancel); } else if self.v.page == p && self.v.pics.stage == Stage::Open && self.v.pics.here != folders::TOP { self.act(Act::Enter(folders::TOP)); } } self.v.page = p; self.v.scroll = 0; if p == Page::Past { self.v.past = record::past(); } self.v.pics.leave(); if p != Page::Cam { self.due = None; self.v.live.count = None; } if p == Page::Pics { if let Some(Stage::New | Stage::Shut) = Some(&self.v.pics.stage) { self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); } else if let Some(f) = self.shelf.film.as_ref().filter(|f| f.plays()) { f.turn(); } self.tend(); }
             Act::Open(i) => if !self.v.asking && self.v.lock.is_some() { let (_, c, m) = page::WAYS[i]; self.v.asking = true; if self.v.page == Page::Cam && c { self.v.live.armed = true; self.v.live.fault = None; } self.v.say = "Say yes in Windows' question to open it.".into(); open(self.h, format!("open {} {}", match (c, m) { (true, true) => "both", (true, _) => "camera", _ => "microphone" }, self.v.set.times[i])); },
@@ -444,6 +444,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 
 fn main() { unsafe {
+    // The setup and the uninstaller are this same program, and so is their part with Windows' yes.
+    let args: Vec<String> = std::env::args().skip(1).collect(); if let Some(c) = install::from_args(&args) { std::process::exit(c as i32); }
+    if let Some(w) = std::env::current_exe().ok().and_then(|e| install::way(&args, &e)) { std::process::exit(setup_window::run(w, args.iter().any(|a| a == "--quiet")) as i32); }
     // One is enough: a second start brings the first to the front.
     let (n, c) = (wide("Local\\SekishoWindow"), wide(CLASS)); let one = CreateMutexW(null(), 0, n.as_ptr()); if !one.is_null() && GetLastError() == ERROR_ALREADY_EXISTS { let h = FindWindowW(c.as_ptr(), null()); if !h.is_null() { let mut p = 0; GetWindowThreadProcessId(h, &mut p); AllowSetForegroundWindow(p); PostMessageW(h, WM_SHOW, 0, 0); } return; }
     let me = GetModuleHandleW(null()); let d = GetDpiForSystem() as i32; let big = icon(32 * d / 96); let small = icon(16 * d / 96);

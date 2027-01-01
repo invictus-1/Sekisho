@@ -3,6 +3,7 @@
 //! What the window shows, drawn from what is known. Asks nobody anything, so the tests can draw every state.
 use crate::{access::{self, Node, Role, Tree}, cam::{Size, Told}, gfx::*, hand::{Kind as Hand, Knob}, path, store::{Look, Set, Use}, theme::{self, Theme}};
 use sekisho::gate::{Kind, Past, What};
+#[path = "setup_page.rs"] pub mod setup_page;
 #[path = "pics.rs"] mod pics; pub use pics::{Field, Form, Need, Pics, Stage};
 
 /// One of the two gates, by the lock's own word.
@@ -25,7 +26,7 @@ pub enum Mode { #[default] Photo, Video, Burst, Lapse }
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub enum Act { Min, Max, Quit, Page(Page), /** One of the three ways in. */ Open(usize), Menu(Menu), Time(usize, u16), Away, Close(bool, bool), Know(String), Forget(String), Look(Look), Strict, ForgetUses,
     /** The live picture on and off. */ Live, Dark, Mode(Mode), Shoot, /** Moved by hand, by itself again, or back to where it was. */ Hand(Hand), Auto(Hand), Burst(u8), Every(u8), Camera(String), Size(Size), Png(bool), Timer(u8), Grid, Mirror, Sound, Folder,
-    /** The locked pictures: a field to type into, going on from there, and back. */ Field(Field), /** What is typed is shown, or not. */ Bare, Go, Cancel, Change, LockNow, See(usize), /** Choosing many begins or ends, and all of them at once. */ Pick, Many, /** A folder: clicked, opened from elsewhere, made, called something else. */ Dir(u32), /** Chosen or not, while many are being chosen: the folder itself always opens. */ Tick(u32), Enter(u32), NewDir, Call, /** The chosen ones should go elsewhere, and there. */ Move, Put(u32), /** To the one before or after it. */ Step(bool), All, Out, Bin, /** Only the folders go, not what is in them. */ Melt, Play, Seek, /** New ones are locked. */ Locked }
+    /** The locked pictures: a field to type into, going on from there, and back. */ Field(Field), /** What is typed is shown, or not. */ Bare, Go, Cancel, Change, LockNow, See(usize), /** Choosing many begins or ends, and all of them at once. */ Pick, Many, /** A folder: clicked, opened from elsewhere, made, called something else. */ Dir(u32), /** Chosen or not, while many are being chosen: the folder itself always opens. */ Tick(u32), Enter(u32), NewDir, Call, /** The chosen ones should go elsewhere, and there. */ Move, Put(u32), /** To the one before or after it. */ Step(bool), All, Out, Bin, /** Only the folders go, not what is in them. */ Melt, Play, Seek, /** New ones are locked. */ Locked, /** In the setup. */ Set(setup_page::Do) }
 pub struct Item { /** What of it is seen, and all of it. */ pub r: R, pub whole: R, pub act: Act, pub role: Role, pub name: String, pub dead: bool, pub chosen: Option<bool>, pub on: Option<bool>, /** Of a slider: what it says, and where it stands from 0 to 1. */ pub value: Option<(String, f32)> }
 
 pub struct View {

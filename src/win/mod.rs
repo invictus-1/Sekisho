@@ -7,6 +7,7 @@ pub mod record;
 pub mod service;
 pub mod setup;
 pub mod sound;
+#[cfg(test)] mod setup_test;
 
 use windows_sys::Win32::{Foundation::*, Security::*, System::{SystemInformation::GetTickCount64, Threading::*}};
 
