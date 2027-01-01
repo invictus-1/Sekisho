@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! What the window shows, drawn from what is known. Asks nobody anything, so the tests can draw every state.
-use crate::{access::{self, Node, Role, Tree}, cam::{Size, Told}, gfx::*, path, store::{Look, Set, Use}, theme::{self, Theme}};
+use crate::{access::{self, Node, Role, Tree}, cam::{Size, Told}, gfx::*, hand::{Kind as Hand, Knob}, path, store::{Look, Set, Use}, theme::{self, Theme}};
 use sekisho::gate::{Kind, Past, What};
 
 /// One of the two gates, by the lock's own word.
@@ -17,11 +17,14 @@ pub fn stands(s: &str) -> Option<[Stand; 2]> {
 pub enum Page { Cam, Gate, Past, Set }
 /// The lists that open below what they belong to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Menu { /** How long one of the three ways in opens. */ Times(usize), Camera, Size, Kind, Timer }
+pub enum Menu { /** How long one of the three ways in opens. */ Times(usize), Camera, Size, Kind, Timer, Burst, Every }
+/// What the round button does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub enum Mode { #[default] Photo, Video, Burst, Lapse }
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub enum Act { Min, Max, Quit, Page(Page), /** One of the three ways in. */ Open(usize), Menu(Menu), Time(usize, u16), Away, Close(bool, bool), Know(String), Forget(String), Look(Look), Strict, ForgetUses,
-    /** The live picture on and off. */ Live, Dark, /** Video, not photos. */ Mode(bool), Shoot, Camera(String), Size(Size), Png(bool), Timer(u8), Grid, Mirror, Sound, Folder }
-pub struct Item { pub r: R, pub act: Act, pub role: Role, pub name: String, pub dead: bool, pub chosen: Option<bool>, pub on: Option<bool> }
+    /** The live picture on and off. */ Live, Dark, Mode(Mode), Shoot, /** Moved by hand, by itself again, or back to where it was. */ Hand(Hand), Auto(Hand), Burst(u8), Every(u8), Camera(String), Size(Size), Png(bool), Timer(u8), Grid, Mirror, Sound, Folder }
+pub struct Item { pub r: R, pub act: Act, pub role: Role, pub name: String, pub dead: bool, pub chosen: Option<bool>, pub on: Option<bool>, /** Of a slider: what it says, and where it stands from 0 to 1. */ pub value: Option<(String, f32)> }
 
 pub struct View {
     /** Nothing: the lock doesn't answer. */ pub lock: Option<[Stand; 2]>, /** Not asked yet. */ pub early: bool,
@@ -32,7 +35,7 @@ pub struct View {
 }
 /// The camera's own page, as far as it isn't kept.
 #[derive(Default)]
-pub struct Live { /** Wanted by hand: it never starts by itself. */ pub armed: bool, pub on: bool, pub told: Told, pub video: bool, /** Seconds until it takes the picture. */ pub count: Option<u32>, /** Recording for so many seconds. */ pub long: Option<u64>, pub flash: bool, pub fault: Option<&'static str> }
+pub struct Live { /** Wanted by hand: it never starts by itself. */ pub armed: bool, pub on: bool, pub told: Told, pub mode: Mode, /** Seconds until it takes the picture. */ pub count: Option<u32>, /** Recording for so many seconds. */ pub long: Option<u64>, pub flash: bool, pub fault: Option<&'static str> }
 impl View {
     pub fn new(here: fn(u64) -> [u32; 5]) -> View { View { lock: None, early: true, uses: vec![], past: vec![], set: Set::default(), dark: true, page: Page::Cam, scroll: 0, most: 0, menu: None, asking: false, say: String::new(), hover: None, focus: None, keys: false, big: false, now: 0, here, live: Live::default() } }
     fn t(&self) -> &'static Theme { if self.dark { &theme::DARK } else { &theme::LIGHT } }
@@ -64,7 +67,7 @@ impl Pen<'_> {
     fn p(&self, v: f32) -> i32 { self.c.px(v) }
     fn hot(&self, a: &Act) -> bool { self.v.hover.as_ref() == Some(a) }
     fn add(&mut self, r: R, act: Act, role: Role, name: impl Into<String>) -> &mut Item {
-        let seen = r.and(self.c.clip); self.items.push(Item { r: seen, act, role, name: name.into(), dead: false, chosen: None, on: None }); self.items.last_mut().unwrap()
+        let seen = r.and(self.c.clip); self.items.push(Item { r: seen, act, role, name: name.into(), dead: false, chosen: None, on: None, value: None }); self.items.last_mut().unwrap()
     }
     /// Around what the keyboard stands on, once the keyboard was used.
     fn ring(&mut self, r: R, a: &Act) { if self.v.keys && self.v.focus.as_ref() == Some(a) { let d = self.p(3.0); self.c.ring(r.inset(-d), 11.0, self.t.gold, 2.0); } }
@@ -119,11 +122,11 @@ fn top(p: &mut Pen) {
 }
 /// 0 fine, 1 look here, 2 not known yet. And in words, also for the sign in the corner.
 pub fn state(v: &View) -> (u8, String) {
-    let Some(l) = v.lock else { if v.live.on && v.live.told.frame.is_some() { return (1, match (v.live.long.is_some(), v.live.told.sound) { (true, true) => "Recording with sound. The gate isn't running", (true, _) => "Recording without sound. The gate isn't running", _ => "The camera is on for you. The gate isn't running" }.into()); } return if v.early { (2, "Asking the gate".into()) } else { (1, "The gate isn't running. Nothing is protected".into()) } };
+    let Some(l) = v.lock else { if v.live.on && v.live.told.frame.is_some() { return (1, format!("{}. The gate isn't running", if v.live.long.is_some() { doing(v) } else { "The camera is on for you" })); } return if v.early { (2, "Asking the gate".into()) } else { (1, "The gate isn't running. Nothing is protected".into()) } };
     if let Some(k) = (0..2).find(|k| !l[*k].open && l[*k].on > 0) { return (1, format!("The {} won't go off", ["camera", "microphone"][k])); }
     let live = v.live.on && v.live.told.frame.is_some(); if live {
         let other = v.uses.iter().find(|u| u.to.is_none() && u.camera); if let Some(u) = other { return (1, format!("The camera is on for you, and {} uses it too", u.name)); }
-        return if v.live.long.is_some() { (1, if v.live.told.sound { "Recording with sound" } else { "Recording without sound" }.into()) } else if v.can(1) { (0, "Only you use the camera. The microphone is open too".into()) } else { (0, "The camera is on for you. Nobody else uses it".into()) };
+        return if v.live.long.is_some() { (1, doing(v).into()) } else if v.can(1) { (0, "Only you use the camera. The microphone is open too".into()) } else { (0, "The camera is on for you. Nobody else uses it".into()) };
     }
     let left = |k: usize| long(l[k].left.max(1).div_ceil(60) * 60);
     match (l[0].open, l[1].open) { (false, false) => (0, "Both gates are closed".into()), (true, true) => (1, format!("Camera and microphone are open, {} left", long(l[0].left.max(l[1].left).max(1).div_ceil(60) * 60))), (true, _) => (1, format!("Camera is open, {} left", left(0))), _ => (1, format!("Microphone is open, {} left", left(1))) }
@@ -214,6 +217,8 @@ fn choices(v: &View, m: Menu) -> Vec<(String, Act, bool)> { let s = &v.set; matc
     Menu::Camera => v.live.told.names.iter().map(|n| (n.clone(), Act::Camera(n.clone()), *n == v.live.told.name)).collect(),
     Menu::Size => v.live.told.sizes.iter().map(|z| (size(*z), Act::Size(*z), *z == v.live.told.size)).collect(),
     Menu::Kind => [(false, "JPEG, smaller"), (true, "PNG, exact")].map(|(p, n)| (n.into(), Act::Png(p), s.png == p)).to_vec(),
+    Menu::Burst => crate::store::BURSTS.map(|n| (format!("{n} pictures"), Act::Burst(n), s.burst == n)).to_vec(),
+    Menu::Every => crate::store::EVERY.map(|n| (long(n as u64), Act::Every(n), s.every == n)).to_vec(),
     Menu::Timer => crate::store::TIMERS.map(|t| (timer(t), Act::Timer(t), s.timer == t)).to_vec(),
 } }
 /// The one that holds now: the keyboard begins there.
@@ -233,6 +238,7 @@ fn menu(p: &mut Pen, m: Menu) {
     }
 }
 
+fn doing(v: &View) -> &'static str { match v.live.mode { Mode::Burst => "Taking a burst", Mode::Lapse => "Recording a time-lapse", _ if v.live.told.sound => "Recording with sound", _ => "Recording without sound" } }
 fn camera(p: &mut Pen, r: R, pic: &mut Option<R>) -> i32 {
     let (v, t) = (p.v, p.t); let l = &v.live; let gap = p.p(16.0); let wide = r.w >= p.p(720.0); let side = p.p(268.0); let bar = p.p(112.0);
     let bw = if wide { r.w - side - gap } else { r.w }; let box_ = R::new(r.x, r.y, bw, (p.c.h - p.p(64.0) - bar).min(bw * 9 / 16).max(p.p(290.0))); let frame = l.told.frame.as_ref().filter(|_| l.on);
@@ -243,7 +249,7 @@ fn camera(p: &mut Pen, r: R, pic: &mut Option<R>) -> i32 {
         let q = box_.mid(w, h); *pic = Some(q); picture(p.c, v, q); if let Some(told) = &mut p.c.told { told.push((q, "Live picture".into())); }
     } else {
         p.c.boxed(box_, 14.0, t.card, t.line, 1.0);
-        let on = v.lock.map(|l| l[0]); let none = on.is_some_and(|s| s.held + s.on == 0); let both = l.video && v.set.sound; let way = if both { 0 } else { 2 }; let time = minutes(v.set.times[way]);
+        let on = v.lock.map(|l| l[0]); let none = on.is_some_and(|s| s.held + s.on == 0); let both = l.mode == Mode::Video && v.set.sound; let way = if both { 0 } else { 2 }; let time = minutes(v.set.times[way]);
         let (head, sub, name, act): (&str, String, &str, Option<Act>) = if v.asking { ("Waiting for your yes", "Say yes in Windows' question to open it.".into(), "", None) } else if l.on { ("Starting", String::new(), "", None) }
             else if let Some(f) = l.fault { ("No picture", f.into(), "Try again", v.can(0).then_some(Act::Live)) } else if v.early { ("Asking the gate", String::new(), "", None) } else if none { ("No camera", "There is none at this PC.".into(), "", None) }
             else if v.can(0) { (if v.lock.is_some() { "The camera is open" } else { "The camera isn't protected" }, if v.lock.is_some() { "Its picture stays dark until you turn it on." } else { "The gate isn't running, so every program can use it. The picture stays dark until you turn it on." }.into(), "Turn on", Some(Act::Live)) }
@@ -253,22 +259,30 @@ fn camera(p: &mut Pen, r: R, pic: &mut Option<R>) -> i32 {
         for s in &lines { let h = p.p(22.0); p.c.text_c(BODY, R::new(box_.x, y, box_.w, h), t.mut_, s); y += h; }
         if let Some(a) = act { let w = p.c.width(STRONG, name) + p.p(30.0); p.button(box_.x + (box_.w + w) / 2, y + p.p(18.0), name, "", true, false, a); }
     }
-    // Below it: photo, the round button, video.
+    // Below it: two ways to take something, the round button, and two more.
     let (cx, cy) = (box_.x + box_.w / 2, foot + bar / 2); let big = p.p(74.0); let ready = frame.is_some(); let running = l.long.is_some();
-    for (video, name, left) in [(false, "Photo", true), (true, "Video", false)] {
-        let on = l.video == video; let f = if on { STRONG } else { BODY }; let w = p.c.width(f, name); let x = if left { cx - big / 2 - p.p(34.0) - w } else { cx + big / 2 + p.p(34.0) }; let k = R::new(x - p.p(8.0), cy - p.p(18.0), w + p.p(16.0), p.p(36.0)); let a = Act::Mode(video); let c = if on || (p.hot(&a) && !running) { t.ink } else { t.mut_ };
-        let told = p.c.told.take(); p.c.text(f, R::new(x, k.y, w + p.p(4.0), k.h), c, name); p.c.told = told; if on { let u = p.p(2.0).max(2); p.c.fill(R::new(x, cy + p.p(15.0), w, u), t.acc); } p.ring(k, &a); let i = p.add(k, a, Role::Choice, name); i.chosen = Some(on); i.dead = running;
+    let (mut left, mut right) = (cx - big / 2 - p.p(30.0), cx + big / 2 + p.p(30.0));
+    for (mode, name, before) in [(Mode::Video, "Video", true), (Mode::Photo, "Photo", true), (Mode::Burst, "Burst", false), (Mode::Lapse, "Time-lapse", false)] {
+        // As wide as in bold: then nothing moves when another one is chosen.
+        let on = l.mode == mode; let w = p.c.width(STRONG, name); let x = if before { left - w } else { right }; let g = p.p(24.0); if before { left = x - g; } else { right = x + w + g; }
+        let k = R::new(x - p.p(8.0), cy - p.p(18.0), w + p.p(16.0), p.p(36.0)); let a = Act::Mode(mode); let c = if on || (p.hot(&a) && !running) { t.ink } else { t.mut_ };
+        let told = p.c.told.take(); p.c.text_c(if on { STRONG } else { BODY }, R::new(x - p.p(2.0), k.y, w + p.p(4.0), k.h), c, name); p.c.told = told; if on { let u = p.p(2.0).max(2); p.c.fill(R::new(x, cy + p.p(15.0), w, u), t.acc); } p.ring(k, &a); let i = p.add(k, a, Role::Choice, name); i.chosen = Some(on); i.dead = running;
     }
     let b = R::new(cx - big / 2, cy - big / 2, big, big); let hot = ready && p.hot(&Act::Shoot); p.c.round(b, 37.0, if ready { t.ink } else { t.line }); let e = p.p(4.0); p.c.round(b.inset(e), 33.0, t.bg); let red = if !ready { t.raise } else if hot { blend(t.ink, t.acc, 30) } else { t.acc };
     if running { let q = p.p(23.0); p.c.round(b.inset(q), 6.0, red); } else { let q = p.p(9.0); p.c.round(b.inset(q), 28.0, red); } p.ring(b, &Act::Shoot);
-    let name = match (running, l.count.is_some(), l.video) { (true, ..) => "Stop recording", (_, true, _) => "Stop the timer", (_, _, true) => "Record", _ => "Take a photo" }; p.add(b, Act::Shoot, Role::Button, name).dead = !ready;
-    if l.on && !running { let w = p.c.width(BODY, "Turn off") + p.p(30.0); if box_.right() - w > cx + big / 2 + p.p(110.0) { p.button(box_.right(), cy - p.p(17.0), "Turn off", "", false, false, Act::Dark); if let Some(i) = p.items.last_mut() { i.name = "Turn off the camera".into(); } } }
+    let name = match (running, l.count.is_some(), l.mode) { (true, _, Mode::Burst) => "Stop the burst", (true, _, Mode::Lapse) => "Stop the time-lapse", (true, ..) => "Stop recording", (_, true, _) => "Stop the timer", (_, _, Mode::Video) => "Record", (_, _, Mode::Burst) => "Take a burst", (_, _, Mode::Lapse) => "Start the time-lapse", _ => "Take a photo" }; p.add(b, Act::Shoot, Role::Button, name).dead = !ready;
+    if l.on && !running { let w = p.c.width(BODY, "Turn off") + p.p(30.0); if box_.right() - w > right { p.button(box_.right(), cy - p.p(17.0), "Turn off", "", false, false, Act::Dark); if let Some(i) = p.items.last_mut() { i.name = "Turn off the camera".into(); } } }
     // How it is taken.
     let s = if wide { R::new(box_.right() + gap + p.p(4.0), r.y, side - p.p(4.0), 0) } else { R::new(r.x, foot + bar + p.p(4.0), r.w, 0) }; let mut y = s.y; let h = p.p(46.0);
     let told = |v: &View| !v.live.told.sizes.is_empty() && v.live.on;
+    if told(v) && !l.told.knobs.is_empty() { let h = p.p(24.0); p.c.text(STRONG, R::new(s.x, y, s.w, h), t.ink, "By hand"); y += h + p.p(4.0); let h = p.p(46.0); for k in &l.told.knobs { y = slider(p, R::new(s.x, y, s.w, h), k); } y += p.p(8.0); }
     if told(v) && l.told.names.len() > 1 { y = setting(p, R::new(s.x, y, s.w, h), "Camera", &l.told.name, Menu::Camera, running); }
     if told(v) { y = setting(p, R::new(s.x, y, s.w, h), "Size", &size(l.told.size), Menu::Size, running); }
-    if l.video { y = switch(p, R::new(s.x, y, s.w, h), "Sound", v.set.sound, Act::Sound, running); if v.set.sound && ready && !v.can(1) && !running {
+    if l.mode == Mode::Burst { y = setting(p, R::new(s.x, y, s.w, h), "At once", &format!("{} pictures", v.set.burst), Menu::Burst, running); }
+    if l.mode == Mode::Lapse {
+        y = setting(p, R::new(s.x, y, s.w, h), "One picture every", &long(v.set.every as u64), Menu::Every, running);
+        if let (Some(g), true) = (v.lock.map(|l| l[0]).filter(|g| g.open), ready) { let s_ = format!("The gate closes in {}, and the time-lapse ends with it. Played, that is {} of video.", long(g.left.max(60)), long(g.left / v.set.every.max(1) as u64 / 30)); y += p.c.words(SMALL, R::new(s.x, y, s.w, 0), t.mut_, 19.0, &s_) + p.p(8.0); }
+    } else if l.mode == Mode::Video { y = switch(p, R::new(s.x, y, s.w, h), "Sound", v.set.sound, Act::Sound, running); if v.set.sound && ready && !v.can(1) && !running {
         if v.lock.is_some_and(|l| l[1].held + l[1].on == 0) { y += p.c.words(SMALL, R::new(s.x, y, s.w, 0), t.mut_, 19.0, "There is no microphone, so the video will have no sound.") + p.p(10.0); } else {
         y += p.c.words(SMALL, R::new(s.x, y, s.w, 0), t.acc, 19.0, "The microphone is closed, so the video will have no sound.") + p.p(10.0); let w = p.c.width(BODY, "Open microphone") + p.p(30.0); let dead = v.asking; p.button(s.x + w, y, "Open microphone", "", false, dead, Act::Open(1)); y += p.p(47.0); } } }
     else { y = setting(p, R::new(s.x, y, s.w, h), "Saved as", if v.set.png { "PNG" } else { "JPEG" }, Menu::Kind, false); }
@@ -283,9 +297,21 @@ pub fn picture(c: &mut Canvas, v: &View, q: R) {
     if v.set.grid { for i in 1..3 { c.tint(R::new(q.x + q.w * i / 3, q.y, one, q.h), 0xffffff, 80); c.tint(R::new(q.x, q.y + q.h * i / 3, q.w, one), 0xffffff, 80); } }
     if l.flash { c.tint(q, 0xffffff, 150); }
     if let Some(n) = l.count { let s = n.to_string(); let big = Font { px: 120.0, ..SIGN }; let told = c.told.take(); let w = c.width(big, &s); let (b, d) = (q.mid(w + c.px(12.0), c.px(170.0)), c.px(3.0)); c.text_c(big, R::new(b.x + d, b.y + d, b.w, b.h), 0, &s); c.text_c(big, b, 0xffffff, &s); c.told = told; }
-    if let Some(n) = l.long { let s = if n >= 3600 { format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60) } else { format!("{}:{:02}", n / 60, n % 60) }; let told = c.told.take(); let w = c.width(STRONG, &s) + c.px(38.0); let b = R::new(q.x + c.px(14.0), q.y + c.px(14.0), w, c.px(30.0)); c.round(b, 15.0, 0x1a1613); let d = c.px(10.0); c.round(R::new(b.x + c.px(11.0), b.y + (b.h - d) / 2, d, d), 5.0, 0xe0563b); c.text(STRONG, R::new(b.x + c.px(28.0), b.y, w, b.h), 0xffffff, &s); c.told = told; }
+    if let Some(n) = l.long { let time = if n >= 3600 { format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60) } else { format!("{}:{:02}", n / 60, n % 60) }; let s = match l.mode { Mode::Burst => format!("{} of {}", l.told.taken, v.set.burst), Mode::Lapse => format!("{time}, {} {}", l.told.taken, if l.told.taken == 1 { "picture" } else { "pictures" }), _ => time }; let told = c.told.take(); let w = c.width(STRONG, &s) + c.px(38.0); let b = R::new(q.x + c.px(14.0), q.y + c.px(14.0), w, c.px(30.0)); c.round(b, 15.0, 0x1a1613); let d = c.px(10.0); c.round(R::new(b.x + c.px(11.0), b.y + (b.h - d) / 2, d, d), 5.0, 0xe0563b); c.text(STRONG, R::new(b.x + c.px(28.0), b.y, w, b.h), 0xffffff, &s); c.told = told; }
     // Round corners: what is outside of them is the page again.
     let rad = c.px(14.0).min(q.w / 2).min(q.h / 2); for y in 0..rad { for x in 0..rad { let d = (((rad - x) as f32 - 0.5).powi(2) + ((rad - y) as f32 - 0.5).powi(2)).sqrt() - rad as f32 + 0.5; if d > 0.0 { let a = (d.min(1.0) * 255.0) as u32; for (px, py) in [(q.x + x, q.y + y), (q.right() - 1 - x, q.y + y), (q.x + x, q.bottom() - 1 - y), (q.right() - 1 - x, q.bottom() - 1 - y)] { c.tint(R::new(px, py, 1, 1), t.bg, a); } } } }
+}
+/// Where on a slider the mouse is, from 0 to 1.
+pub fn part(c: &Canvas, r: R, x: i32) -> f32 { let (d, g) = (c.px(6.0), c.px(8.0)); (x - r.x - d - g) as f32 / (r.w - 2 * d - 2 * g).max(1) as f32 }
+fn slider(p: &mut Pen, r: R, k: &Knob) -> i32 {
+    let t = p.t; let (a, by) = (Act::Hand(k.kind), Act::Auto(k.kind)); let name = k.kind.name(); let h = p.p(24.0); let told = p.c.told.take(); p.c.text(BODY, R::new(r.x, r.y, r.w, h), t.ink, name);
+    // By itself, or back to what the maker thinks is right.
+    let word = if k.can_auto { "Auto" } else { "Reset" }; let mut right = r.right();
+    if k.can_auto || k.now != k.first { let w = p.c.width(SMALL, word) + p.p(16.0); let b = R::new(r.right() - w, r.y + p.p(1.0), w, p.p(22.0)); let hot = p.hot(&by); let (bg, ink) = if k.auto { (t.gold, t.bg) } else { (if hot { blend(t.ink, t.raise, 26) } else { t.raise }, t.ink) }; p.c.boxed(b, 11.0, bg, if k.auto { t.gold } else { t.line }, 1.0); p.c.text_c(SMALL, b, ink, word); p.ring(b, &by); let i = p.add(b, by, if k.can_auto { Role::Switch } else { Role::Button }, if k.can_auto { format!("{name} by itself") } else { format!("Reset {}", name.to_lowercase()) }); if k.can_auto { i.on = Some(k.auto); } right = b.x - p.p(10.0); }
+    let value = k.text(); if !k.auto { p.c.text_r(BODY, R::new(r.x, r.y, right - r.x, h), t.mut_, &value); } p.c.told = told;
+    let d = p.p(6.0); let b = R::new(r.x - d, r.y + h, r.w + 2 * d, r.h - h - p.p(2.0)); let g = p.p(8.0); let (x0, wide) = (r.x + g, r.w - 2 * g); let x = x0 + (wide as f32 * k.part()) as i32; let y = b.y + b.h / 2; let th = p.p(4.0);
+    p.c.round(R::new(r.x, y - th / 2, r.w, th), 2.0, t.line); if !k.auto { p.c.round(R::new(r.x, y - th / 2, x - r.x, th), 2.0, t.gold); } let g = if p.hot(&a) { p.p(9.0) } else { g }; p.c.round(R::new(x - g, y - g, 2 * g, 2 * g), 9.0, if k.auto { t.mut_ } else { t.ink }); p.ring(b, &a);
+    p.add(b, a, Role::Slider, name).value = Some((if k.auto { "by itself".into() } else { value }, k.part())); r.bottom()
 }
 /// A row with a list behind it.
 fn setting(p: &mut Pen, r: R, name: &str, value: &str, m: Menu, dead: bool) -> i32 {
@@ -363,8 +389,8 @@ pub fn tree(c: &mut Canvas, v: &View, items: &[Item]) -> Tree {
     // As one reads: down, and from left to right in a row.
     let step = c.px(24.0).max(1); v_.sort_by_key(|(r, _)| (r.y / step, r.x));
     for (_, o) in v_ { match o {
-        One::Text(r, s) => { let head = ["Gate", "History", "Settings", "Let in", "Open for longer", "Who uses it", "Programs I know", "Look"].contains(&s.as_str()); t.text(0, if head { Role::Heading } else { Role::Text }, s, r); }
-        One::Item(i) => { let mut n = Node::new(access::id(&i.act), i.role, i.name.clone(), i.r); n.press = true; n.dead = i.dead; n.chosen = i.chosen; n.on = i.on; if i.role == Role::Choice { n.of = Some(7); } let at = t.add(if i.role == Role::Tab { tabs } else { hold.unwrap_or(0) }, n); if v.focus.as_ref() == Some(&i.act) { t.focus = at; } }
+        One::Text(r, s) => { let head = ["Gate", "History", "Settings", "Let in", "Open for longer", "Who uses it", "Programs I know", "Look", "By hand"].contains(&s.as_str()); t.text(0, if head { Role::Heading } else { Role::Text }, s, r); }
+        One::Item(i) => { let mut n = Node::new(access::id(&i.act), i.role, i.name.clone(), i.r); n.press = true; n.dead = i.dead; n.chosen = i.chosen; n.on = i.on; if let Some((s, p)) = &i.value { n.value = Some(s.clone()); n.part = Some((*p * 100.0) as f64); } if i.role == Role::Choice { n.of = Some(7); } let at = t.add(if i.role == Role::Tab { tabs } else { hold.unwrap_or(0) }, n); if v.focus.as_ref() == Some(&i.act) { t.focus = at; } }
     } }
     t.news = if v.say.is_empty() { state(v).1.split(',').next().unwrap_or("").to_string() } else { v.say.clone() }; t
 }
@@ -381,9 +407,10 @@ pub mod tests {
         v.past = vec![e(NOW - 90_060, Kind::Microphone, What::Opened(60)), e(NOW - 86_460, Kind::Microphone, What::Over), e(NOW - 86_000, Kind::Camera, What::Meddled), e(NOW - 80_000, Kind::Camera, What::Began), e(NOW - 1080, Kind::Camera, What::Opened(60)), e(NOW - 1080, Kind::Microphone, What::Opened(60))]; if !open { v.past.push(e(NOW - 190, Kind::Camera, What::Closed)); v.past.push(e(NOW - 190, Kind::Microphone, What::Stuck)); }
         v.lock = Some([Stand { open, left: if open { 2520 } else { 0 }, held: !open as u32, on: open as u32 }; 2]); v
     }
+    fn knobs() -> Vec<Knob> { let k = |kind, min, max, step, first, now, auto, can_auto| Knob { kind, min, max, step, first, now, auto, can_auto, ours: kind == Hand::Zoom }; vec![k(Hand::Light, 0, 255, 1, 128, 160, false, false), k(Hand::Shutter, -11, -2, 1, -5, -6, false, true), k(Hand::Focus, 0, 250, 5, 30, 30, true, true), k(Hand::White, 2800, 6500, 10, 4600, 4600, true, true), k(Hand::Zoom, 100, 400, 5, 100, 150, false, false)] }
     fn live(v: &mut View, video: bool) {
         v.page = Page::Cam; v.lock = Some([Stand { open: true, left: 840, held: 0, on: 1 }; 2]); v.uses.truncate(2); v.set.grid = true; v.set.mirror = false; let s = Size { w: 1920, h: 1080, fps: 30 };
-        v.live = Live { on: true, armed: true, video, told: Told { frame: Some(std::sync::Arc::new(crate::cam::Frame { w: 1280, h: 720, b: crate::made::scene(1280, 720), hd: true, full: false })), names: vec!["Webcam".into(), "A second camera with quite a long name".into()], name: "Webcam".into(), sizes: vec![s, Size { w: 1280, h: 720, fps: 30 }], size: s, saved: Some((1, r"C:\Made up\2026-12-31 21.48.03.jpg".into())), ..Told::default() }, ..Live::default() };
+        v.live = Live { on: true, armed: true, mode: if video { Mode::Video } else { Mode::Photo }, told: Told { frame: Some(std::sync::Arc::new(crate::cam::Frame { w: 1280, h: 720, b: crate::made::scene(1280, 720), hd: true, full: false })), names: vec!["Webcam".into(), "A second camera with quite a long name".into()], name: "Webcam".into(), sizes: vec![s, Size { w: 1280, h: 720, fps: 30 }], size: s, saved: Some((1, r"C:\Made up\2026-12-31 21.48.03.jpg".into())), knobs: knobs(), ..Told::default() }, ..Live::default() };
     }
     /// The colours on the page are the camera's own, whatever lies under them, and what is drawn alone is the same as with all the rest.
     #[test] fn the_picture_is_the_cameras() { for dark in [true, false] {
@@ -395,12 +422,14 @@ pub mod tests {
         let mut v = made_up(true); live(&mut v, true); let say = |v: &View| { let mut c = Canvas::new(1.0); c.resize(1280, 800); c.told = Some(vec![]); let d = draw(&mut c, v); (state(v).1.contains("microphone is open"), c.told.unwrap().iter().any(|t| t.1.contains("no sound")), d.items.iter().any(|i| i.act == Act::Open(1))) };
         for (open, held, on, want) in [(true, 0, 1, (true, false, false)), (false, 1, 0, (false, true, true)), (true, 0, 0, (false, true, false)), (false, 0, 0, (false, true, false))] { v.lock.as_mut().unwrap()[1] = Stand { open, left: 9, held, on }; assert_eq!(say(&v), want, "{open} {held} {on}"); }
     }
+    /// The mouse on a slider lands where the knob is drawn.
+    #[test] fn slides() { let mut v = made_up(true); live(&mut v, false); for k in [1.0, 1.5] { let mut c = Canvas::new(k); c.resize((1280.0 * k) as i32, (800.0 * k) as i32); let d = draw(&mut c, &v); for o in &v.live.told.knobs { let i = d.items.iter().find(|i| i.act == Act::Hand(o.kind)).unwrap(); let (r, g) = (i.r, c.px(14.0)); for want in [0.0, 0.25, 1.0] { let x = r.x + g + ((r.w - 2 * g) as f32 * want) as i32; assert!((part(&c, r, x) - want).abs() < 0.01); } assert_eq!(i.value.as_ref().unwrap().1, o.part()); } } }
     /// Every state, both looks, four sizes: nothing loses its end, nothing that can be pressed lies on another, and every one has a name.
     #[test] fn every_page() {
         let out = std::env::var_os("SEKISHO_PICTURES").map(std::path::PathBuf::from);
         let mut states: Vec<(&str, View)> = vec![("closed", made_up(false)), ("open", made_up(true))];
-        for (n, f) in [("history", (|v| v.page = Page::Past) as fn(&mut View)), ("settings", |v| { v.page = Page::Set; v.set.strict = true; }), ("times", |v| v.menu = Some(Menu::Times(0))), ("asking", |v| { v.asking = true; v.say = "Say yes in Windows' question to open it.".into(); }), ("no lock", |v| v.lock = None), ("early", |v| { v.lock = None; v.early = true; }), ("still on", |v| v.lock.as_mut().unwrap()[1] = Stand { open: false, left: 0, held: 1, on: 1 }), ("empty", |v| { v.uses.clear(); v.past.clear(); v.set.known.clear(); v.page = Page::Set; }), ("keys", |v| { v.keys = true; v.focus = Some(Act::Open(0)); }), ("only the camera", |v| { v.lock = Some([Stand { open: true, left: 65, held: 0, on: 1 }, Stand { open: false, left: 0, held: 0, on: 0 }]); v.uses.truncate(1); }), ("camera off", |v| v.page = Page::Cam), ("camera open", |v| { v.page = Page::Cam; v.lock = Some([Stand { open: true, left: 900, held: 0, on: 1 }; 2]); }), ("camera unprotected", |v| { v.page = Page::Cam; v.lock = None; v.live.video = true; }), ("camera", |v| live(v, false)), ("video", |v| { live(v, true); v.live.long = Some(83); v.live.told.sound = true; }),
-            ("video without sound", |v| { live(v, true); v.lock.as_mut().unwrap()[1] = Stand { open: false, left: 0, held: 1, on: 0 }; }), ("video, no microphone", |v| { live(v, true); v.lock.as_mut().unwrap()[1] = Stand { open: true, left: 900, held: 0, on: 0 }; }), ("countdown", |v| { live(v, false); v.live.count = Some(3); v.live.told.fault = Some("There is no room left on the drive."); }), ("sizes", |v| { live(v, false); v.live.told.sizes = (0..40).map(|i| Size { w: 3840 - i * 80, h: 2160 - i * 46, fps: 30 }).collect(); v.menu = Some(Menu::Size); }), ("camera gone", |v| { v.page = Page::Cam; v.lock = Some([Stand { open: true, left: 900, held: 0, on: 1 }; 2]); v.live.fault = Some("Windows' own privacy settings keep the camera from Sekisho."); })] { let mut v = made_up(false); f(&mut v); states.push((n, v)); }
+        for (n, f) in [("history", (|v| v.page = Page::Past) as fn(&mut View)), ("settings", |v| { v.page = Page::Set; v.set.strict = true; }), ("times", |v| v.menu = Some(Menu::Times(0))), ("asking", |v| { v.asking = true; v.say = "Say yes in Windows' question to open it.".into(); }), ("no lock", |v| v.lock = None), ("early", |v| { v.lock = None; v.early = true; }), ("still on", |v| v.lock.as_mut().unwrap()[1] = Stand { open: false, left: 0, held: 1, on: 1 }), ("empty", |v| { v.uses.clear(); v.past.clear(); v.set.known.clear(); v.page = Page::Set; }), ("keys", |v| { v.keys = true; v.focus = Some(Act::Open(0)); }), ("only the camera", |v| { v.lock = Some([Stand { open: true, left: 65, held: 0, on: 1 }, Stand { open: false, left: 0, held: 0, on: 0 }]); v.uses.truncate(1); }), ("camera off", |v| v.page = Page::Cam), ("camera open", |v| { v.page = Page::Cam; v.lock = Some([Stand { open: true, left: 900, held: 0, on: 1 }; 2]); }), ("camera unprotected", |v| { v.page = Page::Cam; v.lock = None; v.live.mode = Mode::Video; }), ("camera", |v| live(v, false)), ("video", |v| { live(v, true); v.live.long = Some(83); v.live.told.sound = true; }),
+            ("video without sound", |v| { live(v, true); v.lock.as_mut().unwrap()[1] = Stand { open: false, left: 0, held: 1, on: 0 }; }), ("video, no microphone", |v| { live(v, true); v.lock.as_mut().unwrap()[1] = Stand { open: true, left: 900, held: 0, on: 0 }; }), ("burst", |v| { live(v, false); v.live.mode = Mode::Burst; v.live.long = Some(0); v.live.told.taken = 7; }), ("time-lapse", |v| { live(v, false); v.live.mode = Mode::Lapse; v.set.every = 5; }), ("time-lapse runs", |v| { live(v, false); v.live.mode = Mode::Lapse; v.live.long = Some(754); v.live.told.taken = 377; }), ("every", |v| { live(v, false); v.live.mode = Mode::Lapse; v.menu = Some(Menu::Every); }), ("countdown", |v| { live(v, false); v.live.count = Some(3); v.live.told.fault = Some("There is no room left on the drive."); }), ("sizes", |v| { live(v, false); v.live.told.sizes = (0..40).map(|i| Size { w: 3840 - i * 80, h: 2160 - i * 46, fps: 30 }).collect(); v.menu = Some(Menu::Size); }), ("camera gone", |v| { v.page = Page::Cam; v.lock = Some([Stand { open: true, left: 900, held: 0, on: 1 }; 2]); v.live.fault = Some("Windows' own privacy settings keep the camera from Sekisho."); })] { let mut v = made_up(false); f(&mut v); states.push((n, v)); }
         for (name, v) in &mut states { for dark in [true, false] { for (w, h, k) in [(1280, 800, 1.0), (760, 560, 1.0), (1600, 1000, 1.5), (2560, 1600, 2.0)] {
             v.dark = dark; let mut c = Canvas::new(k); c.resize(w, h); c.told = Some(vec![]); let d = draw(&mut c, v); let items = d.items; assert!(d.high > 100); assert!(c.cut.is_empty(), "{name} {w}x{h}: {:?}", c.cut);
             for (i, a) in items.iter().enumerate() { assert!(!a.name.is_empty() || a.act == Act::Away, "{:?}", a.act); for b in &items[i + 1..] { if a.act != Act::Away { let o = a.r.and(b.r); assert!(o.w == 0 || o.h == 0, "{name} {w}x{h}: {:?} on {:?}", a.act, b.act); } } }

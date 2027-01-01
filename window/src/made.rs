@@ -3,13 +3,17 @@
 //! A camera that exists only inside this program, for the tests: a landscape whose sun moves. Never part of what is given out.
 #![allow(clippy::missing_safety_doc)]
 use crate::path; use std::{sync::{atomic::*, Mutex}, time::{Duration, Instant}};
-use windows::{core::*, Win32::{Foundation::S_OK, Media::MediaFoundation::*, System::Com::StructuredStorage::PROPVARIANT}};
+use windows::{core::*, Win32::{Foundation::S_OK, Media::MediaFoundation::*, Media::DirectShow::*, System::Com::StructuredStorage::PROPVARIANT}};
 /// What build.ps1 looks for, so that this never gets out. A short name alone the compiler takes apart, and what nobody uses the linker leaves out.
 static MARK: [u8; 46] = *b"SEKISHO-HAS-THE-MADE-UP-CAMERA-OF-THE-TESTS-IN";
 const NONE: GUID = GUID::zeroed();
 #[implement(IMFMediaStream)]
 struct Stream { q: IMFMediaEventQueue, d: IMFStreamDescriptor, parent: Mutex<Option<IMFMediaSource>>, n: AtomicU32, size: Mutex<(usize, usize)>, still: Mutex<Vec<u8>>, t0: Instant }
-#[implement(IMFMediaSource)]
+/// Like a real one it keeps what it was told, whoever asks next: value and flags by number, those of the lens from 100 on.
+pub static TOLD: Mutex<Vec<(i32, i32, i32)>> = Mutex::new(vec![]);
+fn range(p: i32) -> Option<[i32; 5]> { match p { 0 => Some([0, 255, 1, 128, 2]), 7 => Some([2800, 6500, 10, 4600, 3]), 104 => Some([-11, -2, 1, -5, 3]), 106 => Some([0, 250, 5, 30, 3]), _ => None } }
+pub fn told(p: i32) -> (i32, i32) { TOLD.lock().unwrap().iter().find(|t| t.0 == p).map_or_else(|| { let r = range(p).unwrap_or_default(); (r[3], if r[4] & 1 != 0 { 1 } else { 2 }) }, |t| (t.1, t.2)) }
+#[implement(IMFMediaSource, IAMCameraControl, IAMVideoProcAmp)]
 struct Source { q: IMFMediaEventQueue, pd: IMFPresentationDescriptor, s: ComObject<Stream>, seen: AtomicBool }
 macro_rules! events { ($t:ident) => { impl IMFMediaEventGenerator_Impl for $t {
     fn GetEvent(&self, f: MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS) -> Result<IMFMediaEvent> { unsafe { self.q.GetEvent(f.0) } }
@@ -25,10 +29,16 @@ impl IMFMediaStream_Impl for Stream_Impl {
         let n = self.n.fetch_add(1, Ordering::Relaxed); let (w, h) = *self.size.lock().unwrap(); let due = Duration::from_micros(33_333) * n; if let Some(d) = due.checked_sub(self.t0.elapsed()) { std::thread::sleep(d.min(Duration::from_millis(40))); }
         // The small one is the one that gets cut off.
         if w == 640 && n > 45 { let v = PROPVARIANT::default(); return self.q.QueueEventParamVar(MEError.0 as u32, &NONE, HRESULT(0xc00d3ea2u32 as i32), &v); }
-        let mut b = self.still.lock().unwrap(); if b.is_empty() { *b = scene(w, h); } let mut b = b.clone(); sun(&mut b, w, h, n); let m = MFCreateMemoryBuffer(b.len() as u32)?; let mut p = std::ptr::null_mut(); m.Lock(&mut p, None, None)?; std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len()); m.Unlock()?; m.SetCurrentLength(b.len() as u32)?;
+        let mut b = self.still.lock().unwrap(); if b.is_empty() { *b = scene(w, h); } let mut b = b.clone(); sun(&mut b, w, h, n); let more = told(0).0 - 128; if more != 0 { for y in &mut b[..w * h] { *y = (*y as i32 + more / 2).clamp(16, 235) as u8; } } let m = MFCreateMemoryBuffer(b.len() as u32)?; let mut p = std::ptr::null_mut(); m.Lock(&mut p, None, None)?; std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len()); m.Unlock()?; m.SetCurrentLength(b.len() as u32)?;
         let s = MFCreateSample()?; s.AddBuffer(&m)?; s.SetSampleTime(MFGetSystemTime())?; s.SetSampleDuration(333_333)?; if let Some(t) = token.as_ref() { s.SetUnknown(&MFSampleExtension_Token, t)?; } self.q.QueueEventParamUnk(MEMediaSample.0 as u32, &NONE, S_OK, &s)
     } }
 }
+macro_rules! controls { ($t:ident, $from:literal) => { impl $t for Source_Impl {
+    fn GetRange(&self, p: i32, a: *mut i32, b: *mut i32, c: *mut i32, d: *mut i32, e: *mut i32) -> Result<()> { let r = range(p + $from).ok_or(Error::from(HRESULT(0x80070490u32 as i32)))?; unsafe { (*a, *b, *c, *d, *e) = (r[0], r[1], r[2], r[3], r[4]); } Ok(()) }
+    fn Set(&self, p: i32, v: i32, f: i32) -> Result<()> { let r = range(p + $from).ok_or(Error::from(HRESULT(0x80070490u32 as i32)))?; if v < r[0] || v > r[1] || f & r[4] == 0 { return Err(HRESULT(0x80070057u32 as i32).into()); } let mut t = TOLD.lock().unwrap(); t.retain(|t| t.0 != p + $from); t.push((p + $from, v, f)); Ok(()) }
+    fn Get(&self, p: i32, v: *mut i32, f: *mut i32) -> Result<()> { range(p + $from).ok_or(Error::from(HRESULT(0x80070490u32 as i32)))?; unsafe { (*v, *f) = told(p + $from); } Ok(()) }
+} } }
+controls!(IAMCameraControl_Impl, 100); controls!(IAMVideoProcAmp_Impl, 0);
 impl IMFMediaSource_Impl for Source_Impl {
     fn GetCharacteristics(&self) -> Result<u32> { Ok(MFMEDIASOURCE_IS_LIVE.0 as u32) }
     fn CreatePresentationDescriptor(&self) -> Result<IMFPresentationDescriptor> { unsafe { self.pd.Clone() } }

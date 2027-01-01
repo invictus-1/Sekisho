@@ -44,7 +44,7 @@ pub const SHOW: usize = 4;
 /// Take the text from `text()`.
 pub const WRITE: usize = 5;
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Role { Window, Dialog, Button, Switch, Edit, List, Row, Menu, Item, Tabs, Tab, Text, Heading, Bar, Panel, Head, Column, /** Choices of which one holds. */ Group, Choice }
+pub enum Role { Window, Dialog, Button, Switch, Edit, List, Row, Menu, Item, Tabs, Tab, Text, Heading, Bar, Panel, Head, Column, /** Choices of which one holds. */ Group, Choice, Slider }
 
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -53,6 +53,7 @@ pub struct Node {
     pub name: String,
     pub help: String,
     pub value: Option<String>,
+    /** Of a slider: where it stands, in hundredths. */ pub part: Option<f64>,
     /// In the window. Nothing means: scrolled out of sight.
     pub r: R,
     pub on: Option<bool>,
@@ -72,7 +73,7 @@ pub struct Node {
 }
 impl Node {
     pub fn new(id: u64, role: Role, name: impl Into<String>, r: R) -> Node {
-        Node { id, role, name: name.into(), help: String::new(), value: None, r, on: None, chosen: None, open: None, dead: false, press: false, key: "", secret: false, place: (0, 0, 0), of: None, up: 0, kids: vec![] }
+        Node { id, role, name: name.into(), help: String::new(), value: None, part: None, r, on: None, chosen: None, open: None, dead: false, press: false, key: "", secret: false, place: (0, 0, 0), of: None, up: 0, kids: vec![] }
     }
 }
 pub fn id(of: impl Hash) -> u64 { let mut h = std::collections::hash_map::DefaultHasher::new(); of.hash(&mut h); h.finish().max(2) }
@@ -203,7 +204,7 @@ pub unsafe fn front() {
 
 // ---- the answers ----
 
-#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IInvokeProvider, IToggleProvider, IValueProvider, ISelectionProvider, ISelectionItemProvider, IExpandCollapseProvider, IScrollItemProvider)]
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IInvokeProvider, IToggleProvider, IValueProvider, ISelectionProvider, ISelectionItemProvider, IExpandCollapseProvider, IScrollItemProvider, IRangeValueProvider)]
 struct El(u64);
 
 fn gone() -> Error { Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)) }
@@ -229,7 +230,7 @@ impl IRawElementProviderSimple_Impl for El_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> { Ok(ProviderOptions_ServerSideProvider) }
     fn GetPatternProvider(&self, p: UIA_PATTERN_ID) -> Result<IUnknown> {
         let has = self.with(|n| match p {
-            UIA_InvokePatternId => n.press && n.on.is_none() && n.chosen.is_none(),
+            UIA_InvokePatternId => n.press && n.on.is_none() && n.chosen.is_none() && n.part.is_none(), UIA_RangeValuePatternId => n.part.is_some(),
             UIA_TogglePatternId => n.on.is_some(),
             UIA_ValuePatternId => n.value.is_some(),
             UIA_SelectionPatternId => matches!(n.role, Role::List | Role::Tabs | Role::Group),
@@ -248,7 +249,7 @@ impl IRawElementProviderSimple_Impl for El_Impl {
                 Role::Window | Role::Panel => if i == 0 { UIA_WindowControlTypeId } else { UIA_GroupControlTypeId }, Role::Dialog => UIA_WindowControlTypeId, Role::Button => UIA_ButtonControlTypeId, Role::Switch => UIA_CheckBoxControlTypeId, Role::Edit => UIA_EditControlTypeId,
                 Role::List => UIA_ListControlTypeId, Role::Row => UIA_ListItemControlTypeId, Role::Menu => UIA_MenuControlTypeId, Role::Item => UIA_MenuItemControlTypeId, Role::Tabs => UIA_TabControlTypeId, Role::Tab => UIA_TabItemControlTypeId,
                 Role::Text | Role::Heading => UIA_TextControlTypeId, Role::Bar => UIA_ToolBarControlTypeId, Role::Head => UIA_HeaderControlTypeId, Role::Column => UIA_HeaderItemControlTypeId,
-                Role::Group => UIA_GroupControlTypeId, Role::Choice => UIA_RadioButtonControlTypeId,
+                Role::Group => UIA_GroupControlTypeId, Role::Choice => UIA_RadioButtonControlTypeId, Role::Slider => UIA_SliderControlTypeId,
             }.0.into(),
             UIA_NamePropertyId => n.name.as_str().into(),
             UIA_HelpTextPropertyId if !n.help.is_empty() => n.help.as_str().into(),
@@ -330,6 +331,12 @@ impl IValueProvider_Impl for El_Impl {
     fn SetValue(&self, v: &PCWSTR) -> Result<()> { *TEXT.lock().unwrap_or_else(|e| e.into_inner()) = if v.is_null() { String::new() } else { String::from_utf16_lossy(unsafe { v.as_wide() }) }; self.tell(WRITE) }
     fn Value(&self) -> Result<BSTR> { self.with(|n| BSTR::from(n.value.as_deref().unwrap_or(""))) }
     fn IsReadOnly(&self) -> Result<BOOL> { Ok(false.into()) }
+}
+impl IRangeValueProvider_Impl for El_Impl {
+    fn SetValue(&self, v: f64) -> Result<()> { *TEXT.lock().unwrap_or_else(|e| e.into_inner()) = v.to_string(); self.tell(WRITE) }
+    fn Value(&self) -> Result<f64> { self.with(|n| n.part.unwrap_or(0.0)) }
+    fn IsReadOnly(&self) -> Result<BOOL> { Ok(false.into()) }
+    fn Maximum(&self) -> Result<f64> { Ok(100.0) } fn Minimum(&self) -> Result<f64> { Ok(0.0) } fn LargeChange(&self) -> Result<f64> { Ok(10.0) } fn SmallChange(&self) -> Result<f64> { Ok(2.0) }
 }
 impl ISelectionProvider_Impl for El_Impl {
     fn GetSelection(&self) -> Result<*mut SAFEARRAY> {

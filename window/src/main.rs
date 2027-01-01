@@ -4,8 +4,8 @@
 //! the person. It never goes online and keeps two small text files.
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
-#[allow(dead_code)] mod access; #[allow(dead_code)] mod cam; #[cfg(any(test, feature = "made-up"))] mod made; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; mod page; mod store; mod theme; mod who;
-use cam::Cam; use gfx::{Canvas, R}; use page::{Act, Item, Menu, Page, View}; use sekisho::win::{pipe, record, service, setup, wide}; use std::{cell::RefCell, ptr::{null, null_mut}, sync::{atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}, Mutex}, time::{Duration, Instant}}; use store::Look;
+#[allow(dead_code)] mod access; #[allow(dead_code)] mod cam; #[allow(dead_code)] mod hand; #[cfg(any(test, feature = "made-up"))] mod made; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; mod page; mod store; mod theme; mod who;
+use cam::Cam; use gfx::{Canvas, R}; use page::{Act, Item, Menu, Mode, Page, View}; use sekisho::win::{pipe, record, service, setup, wide}; use std::{cell::RefCell, ptr::{null, null_mut}, sync::{atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}, Mutex}, time::{Duration, Instant}}; use store::Look;
 use windows_sys::Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{Com::CoInitializeEx, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*, Time::*}, UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}};
 
 const CLASS: &str = "SekishoWindow";
@@ -16,7 +16,7 @@ static SAID: Mutex<Option<String>> = Mutex::new(None); static ASKED: Mutex<Strin
 fn post(m: u32) { unsafe { PostMessageW(WINDOW.load(SeqCst) as HWND, m, 0, 0); } }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
-struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** The minute last drawn. */ minute: u64, cam: Option<Cam>, /** It was told to let go. */ ending: bool, /** Where the live picture stands. */ pic: Option<R>, /** When the timer takes the picture, and how long the screen flashes. */ due: Option<Instant>, flash: Option<Instant> }
+struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** The minute last drawn. */ minute: u64, cam: Option<Cam>, /** It was told to let go. */ ending: bool, /** Where the live picture stands. */ pic: Option<R>, /** When the timer takes the picture, and how long the screen flashes. */ due: Option<Instant>, flash: Option<Instant>, /** The slider the mouse holds. */ drag: Option<(hand::Kind, R)> }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
 
@@ -63,9 +63,11 @@ impl App {
             Act::Away => if let Some(m) = self.v.menu.take() { self.v.focus = Some(Act::Menu(m)); },
             Act::Camera(n) => { if n != self.v.live.told.name { self.v.set.camera = n; self.v.set.size = Default::default(); self.other(); } self.picked(Menu::Camera); }
             Act::Size(s) => { if s != self.v.live.told.size { self.v.set.size = s; self.other(); } self.picked(Menu::Size); }
-            Act::Png(p) => { self.v.set.png = p; self.picked(Menu::Kind); } Act::Timer(t) => { self.v.set.timer = t; self.picked(Menu::Timer); }
+            Act::Png(p) => { self.v.set.png = p; self.picked(Menu::Kind); } Act::Timer(t) => { self.v.set.timer = t; self.picked(Menu::Timer); } Act::Burst(n) => { self.v.set.burst = n; self.picked(Menu::Burst); } Act::Every(n) => { self.v.set.every = n; self.picked(Menu::Every); }
+            // A slider is moved, not pressed.
+            Act::Hand(_) => {} Act::Auto(k) => if let Some(o) = self.knob(k) { self.hand(k, if o.can_auto && !o.auto { None } else if o.can_auto { Some(o.now) } else { Some(o.first) }); },
             Act::Grid => { self.v.set.grid ^= true; self.keep(); } Act::Mirror => { self.v.set.mirror ^= true; self.keep(); } Act::Sound => { self.v.set.sound ^= true; self.keep(); }
-            Act::Mode(v) => if self.v.live.told.since.is_none() { self.v.live.video = v; self.due = None; self.v.live.count = None; },
+            Act::Mode(v) => if self.v.live.told.since.is_none() { self.v.live.mode = v; self.due = None; self.v.live.count = None; },
             Act::Live => { self.v.live.armed = true; self.v.live.fault = None; self.tend(); } Act::Dark => self.dark(),
             Act::Shoot => self.shoot(),
             Act::Folder => if let Some(d) = cam::folder() { let _ = std::fs::create_dir_all(&d); let (v, d) = (wide("open"), wide(&d.to_string_lossy())); unsafe { ShellExecuteW(self.h, v.as_ptr(), d.as_ptr(), null(), null(), SW_SHOWNORMAL); } },
@@ -86,7 +88,7 @@ impl App {
     fn tend(&mut self) {
         let seen = self.v.page == Page::Cam && unsafe { IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 }; let want = self.v.live.armed && self.v.can(0) && (seen || self.v.live.told.since.is_some()); self.v.live.on = want;
         match &self.cam {
-            None if want => { let w = cam::Want { name: self.v.set.camera.clone(), size: self.v.set.size }; FRAME.store(false, SeqCst); self.ending = false; self.v.live.told.fault = None; self.cam = Some(Cam::start(w, || if !FRAME.swap(true, SeqCst) { post(WM_FRAME); })); }
+            None if want => { let w = cam::Want { name: self.v.set.camera.clone(), size: self.v.set.size, owed: self.v.set.owed.clone() }; FRAME.store(false, SeqCst); self.ending = false; self.v.live.told.fault = None; self.cam = Some(Cam::start(w, || if !FRAME.swap(true, SeqCst) { post(WM_FRAME); })); }
             Some(c) if !want && !self.ending => { c.end(); self.ending = true; self.v.live.told.frame = None; self.due = None; self.v.live.count = None; }
             _ => {}
         }
@@ -94,6 +96,10 @@ impl App {
     /// Another camera or size: this one lets go first, and then it begins again.
     fn other(&mut self) { if let Some(c) = &self.cam { c.end(); self.ending = true; self.v.live.told.frame = None; self.due = None; self.v.live.count = None; } }
     fn dark(&mut self) { self.v.live.armed = false; self.v.live.told.since = None; self.tend(); }
+    fn knob(&self, k: hand::Kind) -> Option<hand::Knob> { self.v.live.told.knobs.iter().find(|o| o.kind == k).cloned() }
+    /// No value: by itself.
+    fn hand(&mut self, k: hand::Kind, v: Option<i32>) { if let (Some(c), false) = (&self.cam, self.ending) { c.set(k, v); self.v.live.told.knobs = c.told().knobs; self.again(); } }
+    fn slide(&mut self, x: i32) { if let Some((k, r)) = self.drag { let p = page::part(&self.c, r, x); if let Some(o) = self.knob(k) { let v = o.at(p); if o.auto || v != o.now { self.hand(k, Some(v)); } } } }
     fn shoot(&mut self) {
         let Some(c) = &self.cam else { return }; if self.ending || self.v.live.told.frame.is_none() { return; }
         if self.v.live.told.since.is_some() { c.stop(); } else if self.due.take().is_some() { self.v.live.count = None; }
@@ -101,7 +107,7 @@ impl App {
     }
     fn take(&mut self) {
         let (Some(c), Some(d)) = (&self.cam, cam::folder()) else { return };
-        if self.v.live.video { c.record(cam::free(&d, "mp4"), self.v.set.sound && self.v.can(1)); } else { let png = self.v.set.png; c.photo(cam::free(&d, if png { "png" } else { "jpg" }), png); self.v.live.flash = true; self.flash = Some(Instant::now()); unsafe { SetTimer(self.h, 1, 100, None); } }
+        match self.v.live.mode { Mode::Video => c.record(cam::free(&d, "mp4"), self.v.set.sound && self.v.can(1)), Mode::Burst => c.burst(cam::burst(&d), self.v.set.burst as u32, self.v.set.png), Mode::Lapse => c.lapse(cam::free(&d, "mp4"), Duration::from_secs(self.v.set.every as u64)), Mode::Photo => { let png = self.v.set.png; c.photo(cam::free(&d, if png { "png" } else { "jpg" }), png); self.v.live.flash = true; self.flash = Some(Instant::now()); unsafe { SetTimer(self.h, 1, 100, None); } } }
     }
     fn tick(&mut self) {
         let now = Instant::now(); if self.flash.is_some_and(|f| now - f > Duration::from_millis(120)) { self.flash = None; self.v.live.flash = false; }
@@ -111,8 +117,10 @@ impl App {
     /// The camera said something.
     fn frame(&mut self) {
         FRAME.store(false, SeqCst); let Some(c) = &self.cam else { return }; let mut t = c.told(); let over = t.over; if self.ending { t.frame = None; } t.saved = t.saved.or(self.v.live.told.saved.take());
-        let l = &mut self.v.live; let what = |t: &cam::Told| (t.frame.is_some(), t.sizes.len(), t.size, t.since.is_some(), t.fault, t.saved.clone()); let old = (what(&l.told), l.fault); let first = old.0.5.is_none() && t.saved.is_some(); l.long = t.since.map(|s| s.elapsed().as_secs()); l.told = t;
-        if over { l.long = None; self.cam = None; if !std::mem::take(&mut self.ending) { self.v.live.armed = false; self.due = None; self.v.live.count = None; if self.v.can(0) { self.v.live.fault = self.v.live.told.fault; } } self.tend(); return self.again(); }
+        let l = &mut self.v.live; let what = |t: &cam::Told| (t.frame.is_some(), t.sizes.len(), t.size, t.since.is_some(), t.fault, t.saved.clone(), t.knobs.clone()); let old = (what(&l.told), l.fault); let first = old.0.5.is_none() && t.saved.is_some(); l.long = t.since.map(|s| s.elapsed().as_secs()); l.told = t;
+        // Written down at once: after a crash the next start puts it back. Before the camera has said its name nothing is known.
+        if !self.v.live.told.name.is_empty() { let (n, w) = (self.v.live.told.name.clone(), self.v.live.told.owed.clone()); let was = self.v.set.owed.iter().find(|o| o.0 == n).map(|o| &o.1); if was.map_or(!w.is_empty(), |o| *o != w) && (over || self.v.live.told.frame.is_some()) { self.v.set.owed.retain(|o| o.0 != n); if !w.is_empty() { self.v.set.owed.push((n, w)); } self.keep(); } }
+        let l = &mut self.v.live; if over { l.long = None; self.cam = None; if !std::mem::take(&mut self.ending) { self.v.live.armed = false; self.due = None; self.v.live.count = None; if self.v.can(0) { self.v.live.fault = self.v.live.told.fault; } } self.tend(); return self.again(); }
         // Recorded while another page was open: it lets go as soon as that is over.
         if old.0.3 && self.v.live.told.since.is_none() { self.tend(); }
         // A picture alone is drawn alone: the rest of the page stays as it is.
@@ -198,19 +206,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_NCMOUSEMOVE => { with(|a| { let n = (w == HTMAXBUTTON as usize).then_some(Act::Max); if a.v.hover != n { a.v.hover = n; a.again(); } if !a.inside { a.inside = true; let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: h, dwHoverTime: 0 }; TrackMouseEvent(&mut t); } }); }
         WM_NCLBUTTONDOWN if w == HTMAXBUTTON as usize => return 0,
         WM_NCLBUTTONUP if w == HTMAXBUTTON as usize => { let c = if IsZoomed(h) != 0 { SC_RESTORE } else { SC_MAXIMIZE }; SendMessageW(h, WM_SYSCOMMAND, c as usize, 0); return 0; }
-        WM_MOUSEMOVE => { with(|a| { let n = a.at(lo(l), hi(l)).map(|i| i.act.clone()); if a.v.hover != n { a.v.hover = n; a.again(); } if !a.inside { a.inside = true; let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 }; TrackMouseEvent(&mut t); } }); return 0; }
+        WM_MOUSEMOVE => { with(|a| { if a.drag.is_some() { return a.slide(lo(l)); } let n = a.at(lo(l), hi(l)).map(|i| i.act.clone()); if a.v.hover != n { a.v.hover = n; a.again(); } if !a.inside { a.inside = true; let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 }; TrackMouseEvent(&mut t); } }); return 0; }
         WM_MOUSELEAVE | WM_NCMOUSELEAVE => { with(|a| { a.inside = false; a.v.hover = None; a.again(); }); }
-        WM_LBUTTONUP => { let c = with(|a| { a.v.keys = false; let x = a.at(lo(l), hi(l)).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
+        WM_LBUTTONDOWN => { with(|a| { if let Some((Act::Hand(k), r)) = a.at(lo(l), hi(l)).map(|i| (i.act.clone(), i.r)) { a.drag = Some((k, r)); a.v.keys = false; a.v.focus = Some(Act::Hand(k)); SetCapture(h); a.slide(lo(l)); } }); return 0; }
+        WM_CAPTURECHANGED => { with(|a| a.drag = None); return 0; }
+        WM_LBUTTONUP => { if with(|a| a.drag.take().is_some()).unwrap_or(false) { ReleaseCapture(); return 0; } let c = with(|a| { a.v.keys = false; let x = a.at(lo(l), hi(l)).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         WM_MOUSEWHEEL => { with(|a| { if a.v.menu.is_none() { let d = (w >> 16) as i16 as i32 * a.c.px(100.0) / 120; a.v.scroll = (a.v.scroll - d).clamp(0, a.v.most); a.again(); } }); return 0; }
         WM_KEYDOWN => { let c = with(|a| { let page = a.c.h - a.c.px(120.0); match w as u16 {
             VK_TAB => a.step(GetKeyState(VK_SHIFT as i32) < 0), VK_DOWN | VK_UP if a.v.menu.is_some() => a.step(w as u16 == VK_UP),
             VK_RETURN | VK_SPACE => if let Some(x) = a.v.focus.clone() { if a.items.iter().any(|i| i.act == x && !i.dead) { a.v.keys = true; return a.act(x); } },
+            VK_LEFT | VK_RIGHT => if let Some(Act::Hand(k)) = a.v.focus { if let Some(o) = a.knob(k) { a.v.keys = true; a.hand(k, Some(o.next(w as u16 == VK_RIGHT))); } },
             VK_ESCAPE => { a.act(Act::Away); } k => { let d = match k { VK_DOWN => a.c.px(60.0), VK_UP => -a.c.px(60.0), VK_NEXT => page, VK_PRIOR => -page, VK_HOME => -a.v.scroll, VK_END => a.v.most, _ => 0 }; if d != 0 && a.v.menu.is_none() { a.v.scroll = (a.v.scroll + d).clamp(0, a.v.most); a.again(); } }
         } None }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         access::WM_ACCESS => { let c = with(|a| match w {
             access::LOOK => { a.c.told = Some(vec![]); let d = page::draw(&mut a.c, &a.v); (a.items, a.pic) = (d.items, d.pic); let t = page::tree(&mut a.c, &a.v, &a.items); access::looked(Some(t)); None }
             access::PRESS | access::MORE => { let x = a.items.iter().find(|i| access::id(&i.act) == l as u64 && !i.dead).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }
-            access::FOCUS => { if let Some(x) = a.items.iter().find(|i| access::id(&i.act) == l as u64).map(|i| i.act.clone()) { a.v.focus = Some(x); a.again(); } None } _ => None
+            access::FOCUS => { if let Some(x) = a.items.iter().find(|i| access::id(&i.act) == l as u64).map(|i| i.act.clone()) { a.v.focus = Some(x); a.again(); } None }
+            access::WRITE => { if let (Some(Act::Hand(k)), Ok(n)) = (a.items.iter().find(|i| access::id(&i.act) == l as u64).map(|i| i.act.clone()), access::text().trim().parse::<f32>()) { if let Some(o) = a.knob(k) { a.hand(k, Some(o.at(n / 100.0))); } } None } _ => None
         }); if c.is_none() { access::looked(None); } if let Some(Some(c)) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         WM_LOCK => { with(App::heard); return 0; } WM_WHO => { with(App::who); return 0; } WM_FRAME => { if with(App::frame).is_none() { FRAME.store(false, SeqCst); } return 0; } WM_TIMER => { with(App::tick); return 0; }
         WM_ASKED => { with(|a| { a.v.asking = false; a.v.say = std::mem::take(&mut *lock(&ASKED)); if !a.v.say.is_empty() && !a.v.can(0) { a.v.live.armed = false; } a.again(); }); return 0; }
@@ -241,7 +253,7 @@ fn main() { unsafe {
     // In the middle, and never larger than the screen.
     let (title, w, t) = (wide("Sekisho"), (1280 * d / 96).min(sw), (800 * d / 96).min(st)); let h = CreateWindowExW(0, c.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, s.left + (sw - w) / 2, s.top + (st - t) / 2, w, t, null_mut(), null_mut(), me, null()); if h.is_null() { return; }
     WINDOW.store(h as isize, SeqCst); let mut v = View::new(here); v.set = store::Set::read(&store::load("settings.txt")); v.uses = store::uses(&store::load("used.txt")); v.past = record::past();
-    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None }; a.look(); APP.with(|x| *x.borrow_mut() = Some(a));
+    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None, drag: None }; a.look(); APP.with(|x| *x.borrow_mut() = Some(a));
     // The shadow and the round corners stay Windows' own.
     let e = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }; DwmExtendFrameIntoClientArea(h, &e); SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER); ShowWindow(h, SW_SHOW);
     keep_asking(); who::watch(|| post(WM_WHO));

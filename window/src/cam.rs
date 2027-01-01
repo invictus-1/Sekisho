@@ -2,7 +2,7 @@
 
 //! The camera itself: a live picture, photos, and video with sound. It runs in a thread of its own, only as long as
 //! somebody looks at it, and lets go of the camera when that ends. Nothing is written but what was asked for.
-use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicI64, Ordering::SeqCst}, mpsc::*, Arc, Mutex}, time::{Duration, Instant}};
+use crate::hand::{Hand, Kind, Knob, Was}; use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst}, mpsc::*, Arc, Mutex}, time::{Duration, Instant}};
 use windows::{core::*, Win32::{Foundation::{GENERIC_WRITE, RPC_E_CHANGED_MODE}, Graphics::Imaging::*, Media::MediaFoundation::*, System::Com::{StructuredStorage::PROPBAG2, *}}};
 
 /// A whole picture as the camera gives it: light for each point, colour for each four (NV12).
@@ -14,10 +14,11 @@ pub struct Size { pub w: u32, pub h: u32, pub fps: u32 }
 pub struct Told {
     pub frame: Option<Arc<Frame>>, /** Largest first. */ pub sizes: Vec<Size>, pub size: Size, pub names: Vec<String>, pub name: String,
     pub since: Option<Instant>, /** It hears something, too. */ pub sound: bool, /** What was saved last, counted. */ pub saved: Option<(u32, PathBuf)>, /** Why it ended, or didn't save. */ pub fault: Option<&'static str>, pub over: bool,
+    /** What can be set by hand, and how it stands. */ pub knobs: Vec<Knob>, /** What still has to be put back. */ pub owed: Vec<Was>, /** So many pictures of a burst or a time-lapse. */ pub taken: u32,
 }
 #[derive(Clone, Default, PartialEq, Debug)]
-pub struct Want { pub name: String, pub size: Size }
-enum Order { Photo { to: PathBuf, png: bool }, Record { to: PathBuf, sound: bool }, Stop, End }
+pub struct Want { pub name: String, pub size: Size, /** What a run before couldn't put back, by the camera's name. */ pub owed: Vec<(String, Vec<Was>)> }
+enum Order { Photo { to: PathBuf, png: bool }, Record { to: PathBuf, sound: bool }, Burst { to: PathBuf, n: u32, png: bool }, Lapse { to: PathBuf, every: Duration }, /** No value: by itself. */ Set(Kind, Option<i32>), Stop, End }
 pub struct Cam { told: Arc<Mutex<Told>>, tx: Sender<Order> }
 impl Cam {
     /// Calls with every new picture, and when something else is new.
@@ -29,6 +30,12 @@ impl Cam {
     pub fn told(&self) -> Told { lock(&self.told).clone() }
     pub fn photo(&self, to: PathBuf, png: bool) { let _ = self.tx.send(Order::Photo { to, png }); }
     pub fn record(&self, to: PathBuf, sound: bool) { let _ = self.tx.send(Order::Record { to, sound }); }
+    /// So many pictures, as fast as they come, into a folder of their own.
+    pub fn burst(&self, to: PathBuf, n: u32, png: bool) { self.anew(); let _ = self.tx.send(Order::Burst { to, n, png }); }
+    /// One picture every so often, played as a video with thirty a second.
+    pub fn lapse(&self, to: PathBuf, every: Duration) { self.anew(); let _ = self.tx.send(Order::Lapse { to, every }); }
+    pub fn set(&self, k: Kind, v: Option<i32>) { if let Some(o) = lock(&self.told).knobs.iter_mut().find(|o| o.kind == k) { o.auto = v.is_none(); if let Some(v) = v { o.now = v; } } let _ = self.tx.send(Order::Set(k, v)); }
+    fn anew(&self) { let mut o = lock(&self.told); if o.since.is_none() { o.taken = 0; } }
     pub fn stop(&self) { let _ = self.tx.send(Order::Stop); }
     /// Waits for nothing. What was recorded is finished first.
     pub fn end(&self) { let _ = self.tx.send(Order::End); }
@@ -63,6 +70,18 @@ impl Frame {
         }); });
         out
     }
+    /// The middle of it, as large as the whole. So many hundredths.
+    pub fn closer(&self, zoom: i32) -> Frame {
+        let (w, h) = (self.w, self.h); let cut = |n: usize| (n * 100 / zoom.max(100) as usize / 2 * 2).clamp(2, n); let (cw, ch) = (cut(w), cut(h)); let (x0, y0) = ((w - cw) / 4 * 2, (h - ch) / 4 * 2); let mut b = vec![0u8; w * h * 3 / 2]; let (yy, uv) = self.b.split_at(w * h); let (oy, ouv) = b.split_at_mut(w * h);
+        let parts = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4); let rows = h.div_ceil(parts * 2) * 2;
+        let (cy, cc): (Vec<_>, Vec<_>) = ((0..w).map(|x| near(x, w, cw)).collect(), (0..w / 2).map(|x| near(x, w / 2, cw / 2)).collect());
+        let mix = |a: u8, b: u8, c: u8, d: u8, s: i32, t: i32| (((a as i32 * (64 - s) + b as i32 * s) * (64 - t) + (c as i32 * (64 - s) + d as i32 * s) * t + 2048) >> 12) as u8;
+        std::thread::scope(|sc| for (n, (py, pc)) in oy.chunks_mut(rows * w).zip(ouv.chunks_mut(rows / 2 * w)).enumerate() { let (cy, cc) = (&cy, &cc); sc.spawn(move || {
+            for (i, row) in py.chunks_mut(w).enumerate() { let (a, b, t) = near(n * rows + i, h, ch); let (ra, rb) = (&yy[(y0 + a) * w + x0..][..cw], &yy[(y0 + b) * w + x0..][..cw]); for (o, &(p, q, s)) in row.iter_mut().zip(cy) { *o = mix(ra[p], ra[q], rb[p], rb[q], s, t); } }
+            for (i, row) in pc.chunks_mut(w).enumerate() { let (a, b, t) = near(n * rows / 2 + i, h / 2, ch / 2); let (ra, rb) = (&uv[(y0 / 2 + a) * w + x0..][..cw], &uv[(y0 / 2 + b) * w + x0..][..cw]); for (o, &(p, q, s)) in row.chunks_mut(2).zip(cc) { for k in 0..2 { o[k] = mix(ra[p * 2 + k], ra[q * 2 + k], rb[p * 2 + k], rb[q * 2 + k], s, t); } } }
+        }); });
+        Frame { w, h, b, hd: self.hd, full: self.full }
+    }
     fn bgr(&self) -> Vec<u8> { let mut o = Vec::with_capacity(self.w * self.h * 3); let (yy, uv) = self.b.split_at(self.w * self.h); for y in 0..self.h { for x in 0..self.w { let c = (y / 2) * self.w + (x & !1); let p = rgb(yy[y * self.w + x] as i32, uv[c] as i32, uv[c + 1] as i32, self.hd, self.full); o.extend([p as u8, (p >> 8) as u8, (p >> 16) as u8]); } } o }
 }
 fn near(at: usize, of: usize, from: usize) -> (usize, usize, i32) { let p = ((at * 2 + 1) * from * 64 / (of * 2)).saturating_sub(32); let far = (from / of / 2).max(1); let a = (p / 64).min(from - 1); (a, (a + far).min(from - 1), if from / of >= 2 { 32 } else { (p % 64) as i32 }) }
@@ -77,9 +96,12 @@ pub fn folder() -> Option<PathBuf> {
 fn place(pictures: &Path, home: &Path, clouds: &[PathBuf]) -> PathBuf { let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase()); let p = low(pictures); if clouds.iter().any(|c| !c.as_os_str().is_empty() && p.starts_with(low(c))) || p.components().any(|c| c.as_os_str().to_string_lossy().starts_with("onedrive")) { home.join("Sekisho") } else { pictures.join("Sekisho") } }
 static GIVEN: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 /// A name by the time that isn't taken yet, and never the same twice: the one before may still be on its way to the drive.
-pub fn free(dir: &Path, ext: &str) -> PathBuf {
+pub fn free(dir: &Path, ext: &str) -> PathBuf { named(dir, &format!(".{ext}")) }
+/// A folder for the pictures of one burst.
+pub fn burst(dir: &Path) -> PathBuf { named(dir, " burst") }
+fn named(dir: &Path, end: &str) -> PathBuf {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }; let n = format!("{}-{:02}-{:02} {:02}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    let mut given = lock(&GIVEN); let p = (1..1000).map(|i| dir.join(if i == 1 { format!("{n}.{ext}") } else { format!("{n} ({i}).{ext}") })).find(|p| !given.contains(p) && !p.exists() && !unfinished(p).exists()).unwrap_or_else(|| dir.join(format!("{n} (more).{ext}"))); given.push(p.clone()); p
+    let mut given = lock(&GIVEN); let p = (1..1000).map(|i| dir.join(if i == 1 { format!("{n}{end}") } else { format!("{n} ({i}){end}") })).find(|p| !given.contains(p) && !p.exists() && !unfinished(p).exists()).unwrap_or_else(|| dir.join(format!("{n} (more){end}"))); given.push(p.clone()); p
 }
 /// Under this name until it is whole.
 fn unfinished(p: &Path) -> PathBuf { p.with_file_name(format!("unfinished {}", p.file_name().unwrap_or_default().to_string_lossy())) }
@@ -134,35 +156,64 @@ unsafe fn run(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn 
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED); MFStartup(MF_VERSION, MFSTARTUP_FULL)?; let t = Instant::now();
     // Just switched on, it takes a moment until Windows lists it.
     let (names, name, src) = loop { match found(&want.name) { Ok(s) => break s, Err(e) => { if t.elapsed() > Duration::from_secs(6) { return Err(e); } if matches!(rx.recv_timeout(Duration::from_millis(300)), Ok(Order::End) | Err(RecvTimeoutError::Disconnected)) { return Ok(()); } } } };
-    let r = look(want, rx, told, call, names, name, &src); let _ = src.Shutdown(); r
+    let hand = Hand::of(&src); let owed = want.owed.iter().find(|o| o.0 == name).map(|o| o.1.clone()).unwrap_or_default(); lock(told).owed = give_back(&hand, owed);
+    let r = look(want, rx, told, call, names, name, &src, &hand); let owed = lock(told).owed.clone(); let left = give_back(&hand, owed); lock(told).owed = left; let _ = src.Shutdown(); r
 }
-unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn Fn(), names: Vec<String>, name: String, src: &IMFMediaSource) -> Result<()> {
+/// As it was before we touched it. What the camera doesn't take now, because it is off for instance, is left for the next time.
+unsafe fn give_back(h: &Hand, v: Vec<Was>) -> Vec<Was> { v.into_iter().filter(|(k, v, a)| h.set(*k, *v, *a).is_err()).collect() }
+/// The PC doesn't fall asleep in the middle of a recording. The screen may.
+unsafe fn awake(on: bool) { use windows::Win32::System::Power::*; SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }); }
+struct Burst { to: PathBuf, png: bool, left: u32, n: u32, /** On their way to the drive. */ going: Arc<AtomicU32>, all: Vec<std::thread::JoinHandle<std::result::Result<(), &'static str>>> }
+impl Burst {
+    /// Not more at once than fit into memory: then it leaves one out, and takes the next.
+    fn frame(&mut self, f: &Arc<Frame>) -> bool { if self.going.load(SeqCst) < 8 { self.n += 1; self.left -= 1; self.going.fetch_add(1, SeqCst); let (f, g, png, to) = (f.clone(), self.going.clone(), self.png, self.to.join(format!("{:03}.{}", self.n, if self.png { "png" } else { "jpg" }))); self.all.push(std::thread::spawn(move || { let r = save(&f, &to, png).map_err(|e| why_not(&e)); g.fetch_sub(1, SeqCst); r })); } self.left == 0 }
+    fn finish(self, done: &Sender<Saved>) { let done = done.clone(); std::thread::spawn(move || { let (mut good, mut bad) = (0, None); for t in self.all { match t.join().unwrap_or(Err("It couldn't be saved.")) { Ok(()) => good += 1, Err(e) => bad = Some(e) } } if good > 0 { let _ = done.send(Ok(self.to)); } if let Some(e) = bad { let _ = done.send(Err(e)); } }); }
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn Fn(), names: Vec<String>, name: String, src: &IMFMediaSource, hand: &Hand) -> Result<()> {
     let a = attrs()?; a.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?; a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?; let r = MFCreateSourceReaderFromMediaSource(src, &a)?;
     let all = kinds(&r); let sizes: Vec<Size> = all.iter().map(|k| k.0).collect(); let size = best(&sizes, want.size).ok_or(E_FAIL)?; let at = all.iter().find(|k| k.0 == size).map_or(0, |k| k.1);
     let _ = r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false); r.SetStreamSelection(VIDEO, true)?; let native = r.GetNativeMediaType(VIDEO, at)?; r.SetCurrentMediaType(VIDEO, None, &native)?;
     let t = MFCreateMediaType()?; t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?; t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?; r.SetCurrentMediaType(VIDEO, None, &t)?;
     let (w, h, hd, full) = shape(&r, native.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_MJPG)?;
-    { let mut o = lock(told); o.names = names; o.name = name; o.sizes = sizes; o.size = size; }
+    { let mut o = lock(told); o.names = names; o.name = name; o.sizes = sizes; o.size = size; o.knobs = hand.knobs(); }
+    let (mut zoom, mut burst, mut lapse): (i32, Option<Burst>, Option<(Duration, Instant)>) = (100, None, None);
     let (mut rec, mut photos, mut n): (Option<Rec>, Vec<(PathBuf, bool)>, u32) = (None, vec![], 0); let (done, saved) = channel::<Saved>();
+    let mut asleep_kept = false;
     let over = loop {
         let (mut f, mut ts, mut s) = (0, 0, None); if let Err(e) = r.ReadSample(VIDEO, 0, None, Some(&mut f), Some(&mut ts), Some(&mut s)) { break Err(e); } if f & 3 != 0 { break Err(HRESULT(0xc00d3ea2u32 as i32).into()); }
         let mut new = false;
         if let Some(s) = s { let b = s.ConvertToContiguousBuffer()?; let (mut p, mut l) = (std::ptr::null_mut(), 0); b.Lock(&mut p, None, Some(&mut l))?;
             let need = w * h * 3 / 2; let got = (l as usize >= need).then(|| std::slice::from_raw_parts(p, need).to_vec()); let _ = b.Unlock();
-            if let Some(b) = got { let f = Arc::new(Frame { w, h, b, hd, full }); if let Some(r) = &mut rec { if let Err(e) = r.frame(&f, ts) { lock(told).fault = Some(why_not(&e)); if let Some(r) = rec.take() { finish(r, &done); } lock(told).since = None; } }
+            if let Some(b) = got { let f = Frame { w, h, b, hd, full }; let f = Arc::new(if zoom > 100 { f.closer(zoom) } else { f });
+                if burst.as_mut().is_some_and(|b| b.frame(&f)) { if let Some(b) = burst.take() { let mut o = lock(told); o.taken = b.n; o.since = None; b.finish(&done); } } else if let Some(b) = &burst { lock(told).taken = b.n; }
+                let now = Instant::now(); let due = match &mut lapse { None => true, Some((every, next)) => now >= *next && { while *next <= now { *next += *every; } true } };
+                if let Some(r) = rec.as_mut().filter(|_| due) { let e = if lapse.is_some() { r.still(&f) } else { r.frame(&f, ts) }; if lapse.is_some() { lock(told).taken = r.n; } if let Err(e) = e { lock(told).fault = Some(why_not(&e)); if let Some(r) = rec.take() { finish(r, &done); } lapse = None; lock(told).since = None; } }
                 for (to, png) in photos.drain(..) { let (f, done) = (f.clone(), done.clone()); std::thread::spawn(move || { let _ = done.send(save(&f, &to, png).map(|_| to).map_err(|e| why_not(&e))); }); } lock(told).frame = Some(f); new = true; }
         }
+        let mut sets: Vec<(Kind, Option<i32>)> = vec![];
         loop { match rx.try_recv() {
+            // A slider gives many, and only the last one counts.
+            Ok(Order::Set(k, v)) => { sets.retain(|s| s.0 != k); sets.push((k, v)); }
+            Ok(Order::Burst { to, n, png }) => if rec.is_none() && burst.is_none() && n > 0 { let mut o = lock(told); o.fault = None; o.taken = 0; o.since = Some(Instant::now()); burst = Some(Burst { to, png, left: n, n: 0, going: Arc::default(), all: vec![] }); },
+            Ok(Order::Lapse { to, every }) => if rec.is_none() && burst.is_none() { match Rec::start(&to, w, h, 30, hd, full, false) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = false; o.taken = 0; o.fault = None; lapse = Some((every.max(Duration::from_millis(50)), r.t0)); rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
             Ok(Order::Photo { to, png }) => { lock(told).fault = None; photos.push((to, png)); }
-            Ok(Order::Record { to, sound }) => if rec.is_none() { match Rec::start(&to, w, h, size.fps, hd, full, sound) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = sound; o.fault = None; rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
-            Ok(Order::Stop) => if let Some(r) = rec.take() { lock(told).since = None; finish(r, &done); },
-            Ok(Order::End) | Err(TryRecvError::Disconnected) => { if let Some(r) = rec.take() { finish(r, &done); } drop(done); for s in saved.iter() { keep_saved(s, &mut n, told); } return Ok(()); }
+            Ok(Order::Record { to, sound }) => if rec.is_none() && burst.is_none() { match Rec::start(&to, w, h, size.fps, hd, full, sound) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = sound; o.fault = None; rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
+            Ok(Order::Stop) => { lapse = None; lock(told).since = None; if let Some(r) = rec.take() { finish(r, &done); } if let Some(b) = burst.take() { b.finish(&done); } }
+            Ok(Order::End) | Err(TryRecvError::Disconnected) => { if let Some(r) = rec.take() { finish(r, &done); } if let Some(b) = burst.take() { b.finish(&done); } drop(done); for s in saved.iter() { keep_saved(s, &mut n, told); } return Ok(()); }
             Err(TryRecvError::Empty) => break,
         } }
+        for (k, v) in sets {
+            let Some(was) = lock(told).knobs.iter().find(|o| o.kind == k).cloned() else { continue }; if was.ours { zoom = v.unwrap_or(was.first); continue; }
+            // First what it was, so that it can be put back whatever happens.
+            if let Ok((n, a)) = hand.get(k) { let mut o = lock(told); if !o.owed.iter().any(|w| w.0 == k) { o.owed.push((k, n, a)); } }
+            if hand.set(k, v.unwrap_or(was.now), v.is_none()).is_err() { if let (Ok((n, a)), Some(o)) = (hand.get(k), lock(told).knobs.iter_mut().find(|o| o.kind == k)) { (o.now, o.auto) = (n, a); } } new = true;
+        }
+        if rec.is_some() != asleep_kept { asleep_kept = rec.is_some(); awake(asleep_kept); }
         while let Ok(s) = saved.try_recv() { keep_saved(s, &mut n, told); new = true; } if new { call(); }
     };
     // The gate closed in the middle of it, or the camera was pulled out: what there is so far is kept.
-    if let Some(r) = rec.take() { finish(r, &done); } drop(done); for s in saved.iter() { keep_saved(s, &mut n, told); } over
+    if let Some(r) = rec.take() { finish(r, &done); } if let Some(b) = burst.take() { b.finish(&done); } drop(done); for s in saved.iter() { keep_saved(s, &mut n, told); } over
 }
 fn keep_saved(s: Saved, n: &mut u32, told: &Mutex<Told>) { let mut o = lock(told); match s { Ok(p) => { *n += 1; o.saved = Some((*n, p)); } Err(e) => { o.fault.get_or_insert(e); } } }
 /// Writing the end takes a moment, and the live picture shouldn't stand still for it.
@@ -195,6 +246,8 @@ impl Rec {
         let base = *self.base.get_or_insert(ticks(self.t0.elapsed()) - ts); let at = (ts + base).max(self.last + 1).max(0); self.last = at;
         self.s.w.WriteSample(0, &sample(&f.b, at, self.step)?)?; self.n += 1; self.s.upto.store(at + self.step, SeqCst); Ok(())
     }
+    /// One after the other, however long it was between them.
+    unsafe fn still(&mut self, f: &Frame) -> Result<()> { let at = self.n as i64 * self.step; self.s.w.WriteSample(0, &sample(&f.b, at, self.step)?)?; self.n += 1; self.s.upto.store(at + self.step, SeqCst); Ok(()) }
     fn end(mut self) -> Result<PathBuf> {
         self.s.stop.store(true, SeqCst); if let Some(e) = self.ear.take() { let _ = e.join(); }
         let r = if self.n == 0 { Err(E_FAIL.into()) } else { unsafe { self.s.w.Finalize() } }; let Rec { s, part, to, .. } = self; drop(s);
@@ -233,7 +286,7 @@ unsafe fn hear(t: &mut Tape, t0: Instant) -> Result<()> { let mut n = 0i64; std:
 #[cfg(test)]
 mod tests {
     use super::*; use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-    fn wait(c: &Cam, s: u64, f: impl Fn(&Told) -> bool) -> Told { let t = Instant::now(); loop { let o = c.told(); if f(&o) { return o; } assert!(t.elapsed().as_secs() < s, "nothing came: over {}, fault {:?}, {} sizes, saved {:?}", o.over, o.fault, o.sizes.len(), o.saved); std::thread::sleep(Duration::from_millis(10)); } }
+    #[track_caller] fn wait(c: &Cam, s: u64, f: impl Fn(&Told) -> bool) -> Told { let t = Instant::now(); loop { let o = c.told(); if f(&o) { return o; } assert!(t.elapsed().as_secs() < s, "nothing came: over {}, fault {:?}, {} sizes, saved {:?}", o.over, o.fault, o.sizes.len(), o.saved); std::thread::sleep(Duration::from_millis(10)); } }
     fn dir(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("sekisho test {} {n}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); d }
     /// Reads a video back: size, pictures, length of the picture and of the sound in ms, the loudest sound, and the longest silence in it.
     unsafe fn back(p: &Path) -> (usize, usize, u32, i64, i64, i32, i64) {
@@ -255,9 +308,29 @@ mod tests {
         let to = free(&d, "mp4"); c.record(to.clone(), false); wait(&c, 10, |t| t.since.is_some()); std::thread::sleep(Duration::from_millis(700)); c.end(); let t = wait(&c, 15, |t| t.over); assert_eq!(t.saved.unwrap(), (4, to.clone())); let b = unsafe { back(&to) }; assert!(b.2 > 5 && b.4 == 0, "{b:?}");
         assert!(!std::fs::read_dir(&d).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().starts_with("unfinished"))); std::fs::remove_dir_all(&d).unwrap();
     }
+    /// By hand, closer, many at once, and one every so often. The camera is left as it was found.
+    #[test] fn by_hand_burst_and_lapse() {
+        use crate::{hand::ALL, made::{told, TOLD}}; let mine = ALL[1]; assert_eq!(mine, Kind::Shutter); let d = dir("hand");
+        // Something a run before left behind, for this camera and for another.
+        TOLD.lock().unwrap().push((106, 200, 2)); let c = Cam::start(Want { owed: vec![("Another one".into(), vec![(Kind::Focus, 5, false)]), ("Made-up camera".into(), vec![(Kind::Focus, 30, true)])], ..Want::default() }, || {});
+        let t = wait(&c, 10, |t| t.frame.is_some()); assert_eq!(told(106), (30, 1), "put back first"); assert!(t.owed.is_empty()); assert_eq!(t.knobs.iter().map(|k| (k.kind, k.auto, k.can_auto, k.ours)).collect::<Vec<_>>(), [(Kind::Light, false, false, false), (Kind::Shutter, true, true, false), (Kind::Focus, true, true, false), (Kind::White, true, true, false), (Kind::Zoom, false, false, true)]);
+        let light = |t: &Told| { let f = t.frame.as_ref().unwrap(); f.b[..f.w * f.h].iter().map(|b| *b as u64).sum::<u64>() / (f.w * f.h) as u64 }; let before = light(&t); for v in 130..=228 { c.set(Kind::Light, Some(v)); } c.set(Kind::Shutter, Some(-8)); wait(&c, 5, |t| t.owed.len() == 2 && light(t) > before + 25); assert_eq!((told(0), told(104)), ((228, 2), (-8, 2))); assert_eq!(c.told().owed, [(Kind::Light, 128, false), (Kind::Shutter, -5, true)]);
+        c.set(Kind::Shutter, None); wait(&c, 5, |_| told(104).1 == 1); c.set(Kind::Light, Some(9999)); wait(&c, 5, |t| t.knobs[0].now == 228);
+        // Three times as close: the white top of the mountain is no longer in it.
+        c.set(Kind::Light, Some(128)); let white = |t: &Told| { let f = t.frame.as_ref().unwrap(); f.b[f.w * f.h * 3 / 10..f.w * f.h / 2].iter().filter(|b| **b > 210).count() }; let few = white(&wait(&c, 5, |t| light(t) < before + 5)); c.set(Kind::Zoom, Some(300)); wait(&c, 5, |t| few > 500 && white(t) == 0); c.set(Kind::Zoom, Some(100)); wait(&c, 5, |t| white(t) > few / 2);
+        let to = burst(&d); c.burst(to.clone(), 12, false); let t = wait(&c, 15, |t| t.saved.as_ref().is_some_and(|s| s.0 == 1)); assert_eq!((t.saved.unwrap().1, t.taken, t.since.is_none(), t.fault), (to.clone(), 12, true, None)); let mut n: Vec<String> = std::fs::read_dir(&to).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect(); n.sort(); assert_eq!((n.len(), n[0].as_str(), n[11].as_str()), (12, "001.jpg", "012.jpg"));
+        // Stopped in the middle.
+        let to = burst(&d); c.burst(free(&d, "nothing"), 9, false); c.stop(); std::thread::sleep(Duration::from_millis(200)); let t = c.told(); assert!(t.fault.is_none() && t.saved.unwrap().0 == 1, "stopped before the first one"); c.burst(to.clone(), 1000, false); wait(&c, 5, |t| t.taken >= 5 && t.taken < 1000); c.stop(); let t = wait(&c, 10, |t| t.saved.as_ref().is_some_and(|s| s.0 == 2)); let n = std::fs::read_dir(&to).unwrap().count(); assert!((5..200).contains(&n), "{n}"); assert!(t.since.is_none());
+        let to = free(&d, "mp4"); c.lapse(to.clone(), Duration::from_millis(200)); wait(&c, 10, |t| t.taken >= 8); c.stop(); let t = wait(&c, 15, |t| t.saved.as_ref().is_some_and(|s| s.0 == 3)); assert_eq!(t.fault, None); let b = unsafe { back(&to) }; assert!(b.0 == 1280 && (8..14).contains(&b.2) && b.3 < 500 && b.4 == 0, "{b:?}");
+        c.end(); let t = wait(&c, 10, |t| t.over); assert!(t.owed.is_empty()); assert_eq!((told(0), told(104).1), ((128, 2), 1), "as it was found"); std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test] fn the_middle_as_large_as_the_whole() {
+        // A grey field with a light square in the middle of it, a quarter as wide.
+        let (w, h) = (64, 48); let mut b = vec![100u8; w * h * 3 / 2]; for y in 18..30 { for x in 24..40 { b[y * w + x] = 200; } } for y in 9..15 { for x in 12..20 { b[w * h + y * w + x * 2] = 60; } } let f = Frame { w, h, b, hd: true, full: false }; let g = f.closer(400); assert_eq!(g.b.len(), f.b.len()); assert!(g.b[..w * h].iter().all(|b| *b == 200) && g.b[w * h..].chunks(2).all(|c| c == [60, 100])); let g = f.closer(200); let l = |x: usize, y: usize| g.b[y * w + x]; assert_eq!((l(32, 24), l(2, 2), l(60, 24), l(20, 24)), (200, 100, 100, 200)); assert_eq!(f.closer(100).b, f.b); for z in [105, 133, 399] { assert_eq!(f.closer(z).b.len(), f.b.len()); }
+    }
     /// The gate closes while it records.
     #[test] fn cut_off_it_keeps_what_there_is() {
-        let d = dir("cut"); let c = Cam::start(Want { name: String::new(), size: Size { w: 640, h: 360, fps: 30 } }, || {}); let t = wait(&c, 10, |t| t.frame.is_some()); assert_eq!(t.size.w, 640); let to = free(&d, "mp4"); c.record(to.clone(), false); wait(&c, 10, |t| t.since.is_some()); let t = wait(&c, 25, |t| t.over); assert_eq!(t.fault, Some("The camera went off.")); assert_eq!(t.saved.unwrap().1, to); assert!(unsafe { back(&to) }.2 > 5); std::fs::remove_dir_all(&d).unwrap();
+        let d = dir("cut"); let c = Cam::start(Want { name: String::new(), size: Size { w: 640, h: 360, fps: 30 }, ..Want::default() }, || {}); let t = wait(&c, 10, |t| t.frame.is_some()); assert_eq!(t.size.w, 640); let to = free(&d, "mp4"); c.record(to.clone(), false); wait(&c, 10, |t| t.since.is_some()); let t = wait(&c, 25, |t| t.over); assert_eq!(t.fault, Some("The camera went off.")); assert_eq!(t.saved.unwrap().1, to); assert!(unsafe { back(&to) }.2 > 5); std::fs::remove_dir_all(&d).unwrap();
     }
     #[test] fn a_drive_without_room_or_right() { let f = Frame { w: 2, h: 2, b: vec![128; 6], hd: true, full: true }; let d = dir("no"); let p = d.join("a file"); std::fs::write(&p, "x").unwrap(); assert!(save(&f, &p.join("x.png"), true).is_err()); std::fs::remove_dir_all(&d).unwrap(); }
     #[test] fn colours() {
@@ -269,7 +342,7 @@ mod tests {
     /// By hand: cargo test --release --offline cost -- --ignored --nocapture
     #[test] #[ignore] fn cost() {
         let f = Frame { w: 1920, h: 1080, b: vec![90; 1920 * 1080 * 3 / 2], hd: true, full: false }; let ms = |n: &str, g: &mut dyn FnMut()| { let t = Instant::now(); for _ in 0..60 { g(); } println!("{n}: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 60.0); };
-        ms("shown 800x450", &mut || { std::hint::black_box(f.shown(800, 450, true)); }); ms("shown 1400x790", &mut || { std::hint::black_box(f.shown(1400, 790, true)); }); ms("copied", &mut || { std::hint::black_box(f.b.clone()); }); ms("the made-up scene's copy", &mut || { std::hint::black_box(crate::made::scene(1280, 720)); });
+        ms("shown 800x450", &mut || { std::hint::black_box(f.shown(800, 450, true)); }); ms("shown 1400x790", &mut || { std::hint::black_box(f.shown(1400, 790, true)); }); ms("closer", &mut || { std::hint::black_box(f.closer(230)); }); ms("copied", &mut || { std::hint::black_box(f.b.clone()); }); ms("the made-up scene's copy", &mut || { std::hint::black_box(crate::made::scene(1280, 720)); });
         let mut v = crate::page::tests::made_up(true); v.live.on = true; v.live.told.frame = Some(Arc::new(f.clone())); let mut c = crate::gfx::Canvas::new(1.0); c.resize(1280, 800); let q = crate::gfx::R::new(176, 64, 800, 450); ms("drawn alone", &mut || crate::page::picture(&mut c, &v, q)); ms("whole page", &mut || { crate::page::draw(&mut c, &v); });
     }
     #[test] fn chooses_and_names() {
