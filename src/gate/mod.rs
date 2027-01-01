@@ -16,13 +16,13 @@ pub const LONGEST: u16 = 720;
 
 /// Everything the service can be asked. There is nothing else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Order { Status, Close, Open { camera: bool, microphone: bool, minutes: u16 } }
+pub enum Order { Status, Close { camera: bool, microphone: bool }, Open { camera: bool, microphone: bool, minutes: u16 } }
 
 impl Order {
     /// Exactly these words and nothing around them, or it is no order.
     pub fn read(b: &[u8]) -> Option<Order> {
         let s = std::str::from_utf8(b).ok()?;
-        match s { "status" => return Some(Order::Status), "close" => return Some(Order::Close), _ => {} }
+        match s { "status" => return Some(Order::Status), "close" => return Some(Order::Close { camera: true, microphone: true }), "close camera" => return Some(Order::Close { camera: true, microphone: false }), "close microphone" => return Some(Order::Close { camera: false, microphone: true }), _ => {} }
         let (what, n) = s.strip_prefix("open ")?.split_once(' ')?;
         let (camera, microphone) = match what { "camera" => (true, false), "microphone" => (false, true), "both" => (true, true), _ => return None };
         if n.is_empty() || n.len() > 3 || !n.bytes().all(|c| c.is_ascii_digit()) { return None; }
@@ -43,7 +43,7 @@ impl Gate {
         if camera { self.until[0] = t; }
         if microphone { self.until[1] = t; }
     }
-    pub fn close(&mut self) { self.until = [None; 2]; }
+    pub fn close(&mut self, camera: bool, microphone: bool) { if camera { self.until[0] = None; } if microphone { self.until[1] = None; } }
     /// Milliseconds left, or nothing when it is closed.
     pub fn left(&self, k: Kind, now: u64) -> Option<u64> { self.until[k as usize].and_then(|t| t.checked_sub(now)).filter(|&l| l > 0) }
     /// When the next of them closes, from now.
@@ -71,6 +71,21 @@ pub struct Calm { failed: u32, after: u64 }
 impl Calm {
     pub fn may(&self, now: u64) -> bool { now >= self.after }
     pub fn went(&mut self, well: bool, now: u64) { if well { *self = Calm::default(); } else { self.failed += 1; self.after = now + match self.failed { 1 => 30_000, 2 => 300_000, _ => 1_800_000 }; } }
+}
+
+/// What happened at the gate, for the history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What { /** For so many minutes. */ Opened(u16), /** Somebody asked. */ Closed, /** The time was over. */ Over, /** The PC or the service started anew while it was open. */ Began, /** Somebody else had switched it on while it was closed. */ Meddled, /** It won't go off. */ Stuck }
+/// One line of the history. `at`: seconds since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Past { pub at: u64, pub kind: Kind, pub what: What }
+impl Past {
+    pub fn write(&self) -> String { let (w, n) = match self.what { What::Opened(m) => ("opened", m), What::Closed => ("closed", 0), What::Over => ("over", 0), What::Began => ("began", 0), What::Meddled => ("meddled", 0), What::Stuck => ("stuck", 0) }; format!("{} {} {w} {n}", self.at, self.kind.name()) }
+    pub fn read(s: &str) -> Option<Past> {
+        let v: Vec<&str> = s.split(' ').collect(); let [at, kind, what, n] = v[..] else { return None };
+        let what = match what { "opened" => What::Opened(n.parse().ok()?), "closed" => What::Closed, "over" => What::Over, "began" => What::Began, "meddled" => What::Meddled, "stuck" => What::Stuck, _ => return None };
+        Some(Past { at: at.parse().ok()?, kind: Kind::read(kind)?, what })
+    }
 }
 
 /// How a device stands.
@@ -103,24 +118,28 @@ pub fn step(open: bool, stands: Stands, ours: bool) -> Step {
 mod tests {
     use super::*;
     #[test] fn only_these_orders() {
-        assert_eq!(Order::read(b"status"), Some(Order::Status)); assert_eq!(Order::read(b"close"), Some(Order::Close));
+        assert_eq!(Order::read(b"status"), Some(Order::Status)); assert_eq!(Order::read(b"close"), Some(Order::Close { camera: true, microphone: true })); assert_eq!(Order::read(b"close camera"), Some(Order::Close { camera: true, microphone: false }));
         assert_eq!(Order::read(b"open camera 60"), Some(Order::Open { camera: true, microphone: false, minutes: 60 }));
         assert_eq!(Order::read(b"open both 720"), Some(Order::Open { camera: true, microphone: true, minutes: 720 }));
         for bad in ["", "STATUS", "status\n", " status", "close x", "open", "open camera", "open camera 0", "open camera 721", "open camera 9999", "open camera -1", "open camera +5", "open camera 5 ", "open  camera 5", "open speaker 5", "open camera 5\0", "restore", "open camera ٥"] { assert_eq!(Order::read(bad.as_bytes()), None, "{bad:?}"); }
         assert_eq!(Order::read(&[0xff, 0xfe]), None);
     }
-    #[test] fn only_opening_needs_a_yes() { assert!(!Order::Status.needs_yes()); assert!(!Order::Close.needs_yes()); assert!(Order::read(b"open both 1").unwrap().needs_yes()); }
+    #[test] fn only_opening_needs_a_yes() { assert!(!Order::Status.needs_yes()); assert!(!Order::read(b"close microphone").unwrap().needs_yes()); assert!(Order::read(b"open both 1").unwrap().needs_yes()); }
     #[test] fn starts_closed_and_closes_by_itself() {
         let mut g = Gate::default(); for k in KINDS { assert_eq!(g.left(k, 0), None); }
         g.open(true, false, 1, 1000); assert_eq!(g.left(Kind::Camera, 1000), Some(60_000)); assert_eq!(g.left(Kind::Microphone, 1000), None); assert_eq!(g.next(2000), Some(59_000));
         assert_eq!(g.left(Kind::Camera, 61_000), None); assert_eq!(g.left(Kind::Camera, 900_000), None); assert_eq!(g.next(61_000), None);
-        g.open(true, true, 720, 0); g.close(); assert_eq!(g, Gate::default());
+        g.open(true, true, 720, 0); g.close(true, false); assert_eq!((g.left(Kind::Camera, 0), g.left(Kind::Microphone, 0).is_some()), (None, true)); g.close(true, true); assert_eq!(g, Gate::default());
         g.open(true, false, u16::MAX, 0); assert_eq!(g.left(Kind::Camera, 0), Some(720 * 60_000));
     }
     #[test] fn no_endless_quarrel() {
         let mut q = Quarrel::default(); let mut n = 0;
         for t in (0..60_000).step_by(100) { if q.may("a", t) { n += 1; } } assert_eq!(n, 5); assert!(q.may("b", 100)); assert!(q.busy());
         assert!(q.may("a", 200_000)); assert!(!q.may("a", 200_100));
+    }
+    #[test] fn history_reads_what_it_wrote() {
+        for what in [What::Opened(60), What::Closed, What::Over, What::Began, What::Meddled, What::Stuck] { let p = Past { at: 1_798_000_000, kind: Kind::Microphone, what }; assert_eq!(Past::read(&p.write()), Some(p)); }
+        for bad in ["", "1 camera opened", "x camera closed 0", "1 speaker closed 0", "1 camera danced 0", "1 camera opened 99999", "1 camera closed 0 0"] { assert_eq!(Past::read(bad), None, "{bad}"); }
     }
     #[test] fn silence_stays_rare() {
         let (mut c, mut n) = (Calm::default(), 0); for t in (0..3_600_000).step_by(3_000) { if c.may(t) { n += 1; c.went(false, t); } } assert_eq!(n, 4);

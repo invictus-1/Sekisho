@@ -4,7 +4,7 @@
 //! switches off whatever is plugged in or switched on meanwhile. It starts no programs, loads nothing but Windows' own
 //! parts, and never goes online.
 use super::{devices, now, pipe, record, sound, wide, Handle};
-use crate::gate::{step, Calm, Gate, Kind, Order, Quarrel, Stands, Step, KINDS};
+use crate::gate::{step, Calm, Gate, Kind, Order, Quarrel, Stands, Step, What, KINDS};
 use std::{ffi::c_void, ptr::{null, null_mut}, sync::{atomic::{AtomicPtr, AtomicU32, Ordering::SeqCst}, mpsc}, time::{Duration, Instant}};
 use windows_sys::{core::PWSTR, Win32::{Devices::DeviceAndDriverInstallation::*, Foundation::*, Storage::FileSystem::DELETE, System::{Services::*, Threading::*}}};
 
@@ -48,6 +48,8 @@ unsafe extern "system" fn main(_: u32, _: *mut PWSTR) {
         loop { p.serve(|o| { let (a, b) = mpsc::channel(); if ask.send((o, a)).is_err() { return "gone".into(); } SetEvent(WAKE.load(SeqCst)); b.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| "late".into()) }); }
     });
     say(SERVICE_RUNNING, 0); let all = [stop, wake];
+    let last = record::past(); for k in KINDS { if last.iter().rev().find(|p| p.kind == k && p.what != What::Meddled && p.what != What::Stuck).is_some_and(|p| matches!(p.what, What::Opened(_))) { record::happened(k, What::Began); } }
+    let (mut was, mut stuck) = ([false; 2], false);
     loop {
         // Without Windows' word about new devices, and while something wouldn't go off, it looks by itself.
         let soonest = if failed || quarrel.busy() { 3_000 } else if watching { 300_000 } else { 5_000 };
@@ -55,11 +57,20 @@ unsafe extern "system" fn main(_: u32, _: *mut PWSTR) {
         match WaitForMultipleObjects(2, all.as_ptr(), 0, wait) { WAIT_OBJECT_0 => break, WAIT_FAILED => break, _ => {} }
         let mut waiting = vec![];
         while let Ok((o, back)) = orders.try_recv() {
-            match o { Order::Close => gate.close(), Order::Open { camera, microphone, minutes } => gate.open(camera, microphone, minutes, now()), Order::Status => {} }
+            match o {
+                Order::Close { camera, microphone } => { for (k, this) in KINDS.into_iter().zip([camera, microphone]) { if this && gate.left(k, now()).is_some() { record::happened(k, What::Closed); was[k as usize] = false; } } gate.close(camera, microphone); }
+                Order::Open { camera, microphone, minutes } => { gate.open(camera, microphone, minutes, now()); for (k, this) in KINDS.into_iter().zip([camera, microphone]) { if this { record::happened(k, What::Opened(minutes)); } } }
+                Order::Status => {}
+            }
             waiting.push(back);
         }
         if waiting.is_empty() && WaitForSingleObject(stop, 250) == WAIT_OBJECT_0 { break; }        // a device brings several changes at once
         settle(&gate, &mut quarrel, &mut calm, &mut failed);
+        for k in KINDS {
+            let open = gate.left(k, now()).is_some(); if was[k as usize] && !open { record::happened(k, What::Over); } was[k as usize] = open;
+        }
+        // Once each time it begins, not every 3 seconds.
+        if failed && !stuck { for k in KINDS { if gate.left(k, now()).is_none() && devices::here(k).iter().any(|i| devices::stands(i) == Stands::On) { record::happened(k, What::Stuck); stuck = true; } } } stuck &= failed;
         for w in waiting { let _ = w.send(tell(&gate)); }
     }
     if !watch.is_null() { CM_Unregister_Notification(watch); }
@@ -80,7 +91,7 @@ fn settle(gate: &Gate, quarrel: &mut Quarrel, calm: &mut Calm, failed: &mut bool
                 Step::Nothing => {}
                 // Not written down means not switched off: it must always be possible to put it back.
                 Step::NoteAndOff => if record::put(&id, k) { close.push(id); } else { *failed = true; },
-                Step::OffAgain => if quarrel.may(&id, t) { if !before { OTHERS.fetch_add(1, SeqCst); } close.push(id); } else { *failed = true; },
+                Step::OffAgain => if quarrel.may(&id, t) { if !before { OTHERS.fetch_add(1, SeqCst); record::happened(k, What::Meddled); } close.push(id); } else { *failed = true; },
                 Step::Back => if devices::on(&id) { record::strike(&id); } else { *failed = true; },
             }
         }
