@@ -16,7 +16,12 @@ fn files(d: &Path) -> Vec<PathBuf> { fs::read_dir(d).map(|l| l.flatten().map(|f|
 pub fn count(d: &Path) -> usize { files(d).len() }
 /// All that this key opens, and how many it doesn't.
 pub fn list(d: &Path, s: &Secret) -> (Vec<Shot>, usize) {
-    let (mut v, mut bad) = (vec![], 0); for path in files(d) { match Sealed::open(&path, s) { Ok((_, front)) => v.push(Shot { path, front }), Err(_) => bad += 1 } } in_order(&mut v); (v, bad)
+    let all = files(d); let n = all.len(); let mut v: Vec<Shot> = side_by_side(all, |path| Sealed::open(&path, s).ok().map(|(_, front)| Shot { path, front })).into_iter().flatten().collect(); in_order(&mut v); let bad = n - v.len(); (v, bad)
+}
+/// The same with each of them, on several processors when there are many. In the same order.
+pub fn side_by_side<A: Send, B: Send>(all: Vec<A>, f: impl Fn(A) -> B + Sync) -> Vec<B> {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(all.len().div_ceil(2)); if n < 2 { return all.into_iter().map(f).collect(); } let todo = Mutex::new(all.into_iter().enumerate()); let done = Mutex::new(vec![]);
+    std::thread::scope(|s| for _ in 0..n { s.spawn(|| loop { let Some((i, a)) = todo.lock().unwrap_or_else(|e| e.into_inner()).next() else { return }; let b = f(a); done.lock().unwrap_or_else(|e| e.into_inner()).push((i, b)); }); }); let mut v = done.into_inner().unwrap_or_else(|e| e.into_inner()); v.sort_by_key(|o| o.0); v.into_iter().map(|o| o.1).collect()
 }
 /// Newest first. A burst stays in one piece, also when it took longer than a second and something else was taken in the same one.
 pub fn in_order(v: &mut [Shot]) { let mut last = std::collections::HashMap::<String, u64>::new(); for f in v.iter().map(|s| &s.front).filter(|f| !f.group.is_empty()) { let l = last.entry(f.group.clone()).or_default(); *l = f.at.max(*l); } v.sort_by_cached_key(|s| { let f = &s.front; std::cmp::Reverse(match last.get(&f.group) { Some(l) => (*l, f.group.clone(), f.name.clone()), None => (f.at, f.name.clone(), String::new()) }) }); }
@@ -47,6 +52,12 @@ pub fn fresh(old: Option<(&seal::KeyFile, &Arc<Secret>)>, password: &str) -> sea
 mod tests {
     use super::*; use std::io::Write;
     fn put(d: &Path, s: &Secret, name: &str, at: u64, b: &[u8]) { let mut f = Sealed::new(&d.join(seal::name().unwrap()), &s.public()).unwrap(); f.write_all(b).unwrap(); f.finish(&Front { name: name.into(), at, ..Front::default() }).unwrap(); }
+    #[test] #[ignore] fn smooth() {
+        let d = seal::tests::dir("smooth"); let s = Secret::new().unwrap(); let b = vec![7u8; 300_000]; for i in 0..1500 { let mut f = Sealed::new(&d.join(seal::name().unwrap()), &s.public()).unwrap(); f.write_all(&b[..if i == 0 { b.len() } else { 2000 }]).unwrap(); f.finish(&Front { name: i.to_string(), at: i, thumb: vec![3; 12_000], ..Front::default() }).unwrap(); }
+        for _ in 0..3 { let t = std::time::Instant::now(); let (v, bad) = list(&d, &s); eprintln!("opening {} locked ones {:>25.1} ms", v.len(), t.elapsed().as_secs_f64() * 1000.0); assert_eq!((v.len(), bad), (1500, 0)); }
+        let mut f = crate::folders::Folders::default(); let a = f.add(0, "a").unwrap(); f.put((0..5000).map(|i| format!("{i:024}.sekisho")), &Default::default(), a).unwrap(); for _ in 0..3 { let t = std::time::Instant::now(); f.write(&d, &s.public()).unwrap(); eprintln!("writing the folders of 5000 {:>23.1} ms", t.elapsed().as_secs_f64() * 1000.0); }
+        let t = std::time::Instant::now(); crate::folders::Folders::read(&d, &s).unwrap(); eprintln!("reading them {:>38.1} ms", t.elapsed().as_secs_f64() * 1000.0); fs::remove_dir_all(&d).unwrap();
+    }
     #[test] fn a_burst_stays_together() {
         let one = |name: &str, at, group: &str| Shot { path: name.into(), front: Front { name: name.into(), at, group: group.into(), ..Default::default() } }; let g = "x 05 burst";
         let mut v = vec![one("x 05 burst 001.jpg", 5, g), one("x 05.jpg", 5, ""), one("x 05 burst 003.jpg", 6, g), one("x 06.jpg", 6, ""), one("x 05 burst 002.jpg", 5, g), one("x 04.mp4", 4, "")]; in_order(&mut v); let n: Vec<_> = v.iter().map(|s| s.front.name.as_str()).collect(); assert_eq!(n, ["x 06.jpg", "x 05 burst 003.jpg", "x 05 burst 002.jpg", "x 05 burst 001.jpg", "x 05.jpg", "x 04.mp4"]);

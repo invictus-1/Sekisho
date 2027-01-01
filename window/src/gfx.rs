@@ -221,19 +221,24 @@ impl Canvas {
     /// Only the outline of a rounded box.
     pub fn ring(&mut self, r: R, rad: f32, c: u32, thick: f32) {
         let t = self.px(thick).max(1);
-        let keep = self.grab(r);
-        self.rounded(r, rad, c, None);
-        let (inner, w) = (r.inset(t), self.w);
-        let rad = (rad * self.scale - t as f32).max(0.0).min(inner.w as f32 / 2.0).min(inner.h as f32 / 2.0);
-        let (cx, cy) = (inner.x as f32 + inner.w as f32 / 2.0, inner.y as f32 + inner.h as f32 / 2.0);
-        let v = keep.0;
+        let (v, inner, w) = (r.and(self.clip), r.inset(t), self.w);
+        let limit = |rad: f32, r: R| rad.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0).max(0.0);
+        let (ro, ri) = (limit(rad * self.scale, r), limit((rad * self.scale - t as f32).max(0.0), inner));
+        // So much of a pixel lies in the box.
+        let cov = |r: R, rad: f32, x: i32, y: i32| {
+            let (qx, qy) = ((x as f32 + 0.5 - r.x as f32 - r.w as f32 / 2.0).abs() - r.w as f32 / 2.0 + rad, (y as f32 + 0.5 - r.y as f32 - r.h as f32 / 2.0).abs() - r.h as f32 / 2.0 + rad);
+            let d = if rad > 0.0 { (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad } else { qx.max(qy) }; ((0.5 - d).clamp(0.0, 1.0) * 255.0) as u32
+        };
+        // Only the edge is looked at, never the middle: that is most of it.
+        let (edge, turn) = (t + 1, ro.ceil() as i32 + t + 1);
         let p = self.pixels();
-        for y in v.y..v.bottom() { for x in v.x..v.right() {
-            let (qx, qy) = ((x as f32 + 0.5 - cx).abs() - inner.w as f32 / 2.0 + rad, (y as f32 + 0.5 - cy).abs() - inner.h as f32 / 2.0 + rad);
-            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.0 { let i = (y * w + x) as usize; p[i] = blend(keep.1[((y - v.y) * v.w + x - v.x) as usize], p[i], (cov * 255.0) as u32); }
-        } }
+        for y in v.y..v.bottom() {
+            let side = if y >= r.y + turn && y < r.bottom() - turn { edge } else if y >= r.y + edge && y < r.bottom() - edge { turn } else { r.w };
+            let mut x = v.x; while x < v.right() {
+                if x >= r.x + side && x < r.right() - side { x = r.right() - side; continue; }
+                let i = (y * w + x) as usize; let was = p[i]; p[i] = blend(was, blend(c, was, cov(r, ro, x, y)), cov(inner, ri, x, y)); x += 1;
+            }
+        }
     }
     /// What a floating box casts on the page: a shadow, or a glow in the neon themes.
     pub fn shadow(&mut self, r: R) {

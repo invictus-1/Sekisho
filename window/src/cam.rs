@@ -2,7 +2,7 @@
 
 //! The camera itself: a live picture, photos, and video with sound. It runs in a thread of its own, only as long as
 //! somebody looks at it, and lets go of the camera when that ends. Nothing is written but what was asked for.
-use crate::{hand::{Hand, Kind, Knob, Was}, seal::{self, Front, Public, Sealed}, stream}; use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst}, mpsc::*, Arc, Mutex}, time::{Duration, Instant}};
+use crate::{hand::{Hand, Kind, Knob, Was}, seal::{self, Front, Public, Sealed}, stream}; use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst}, mpsc::*, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 use windows::{core::*, Win32::{Foundation::RPC_E_CHANGED_MODE, Graphics::Imaging::*, Media::MediaFoundation::*, System::Com::{StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2}, *}}};
 
 /// A whole picture as the camera gives it: light for each point, colour for each four (NV12).
@@ -93,7 +93,7 @@ impl Frame {
         }); });
         Frame { w, h, b, hd: self.hd, full: self.full }
     }
-    fn bgr(&self) -> Vec<u8> { let mut o = Vec::with_capacity(self.w * self.h * 3); let (yy, uv) = self.b.split_at(self.w * self.h); for y in 0..self.h { for x in 0..self.w { let c = (y / 2) * self.w + (x & !1); let p = rgb(yy[y * self.w + x] as i32, uv[c] as i32, uv[c + 1] as i32, self.hd, self.full); o.extend([p as u8, (p >> 8) as u8, (p >> 16) as u8]); } } o }
+    pub fn bgr(&self) -> Vec<u8> { let mut o = Vec::with_capacity(self.w * self.h * 3); let (yy, uv) = self.b.split_at(self.w * self.h); for y in 0..self.h { for x in 0..self.w { let c = (y / 2) * self.w + (x & !1); let p = rgb(yy[y * self.w + x] as i32, uv[c] as i32, uv[c + 1] as i32, self.hd, self.full); o.extend([p as u8, (p >> 8) as u8, (p >> 16) as u8]); } } o }
 }
 fn near(at: usize, of: usize, from: usize) -> (usize, usize, i32) { let p = ((at * 2 + 1) * from * 64 / (of * 2)).saturating_sub(32); let far = (from / of / 2).max(1); let a = (p / 64).min(from - 1); (a, (a + far).min(from - 1), if from / of >= 2 { 32 } else { (p % 64) as i32 }) }
 
@@ -198,7 +198,7 @@ unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn
     { let mut o = lock(told); o.names = names; o.name = name; o.sizes = sizes; o.size = size; o.knobs = hand.knobs(); }
     let (mut zoom, mut burst, mut lapse): (i32, Option<Burst>, Option<(Duration, Instant)>) = (100, None, None);
     let (mut rec, mut photos, mut n): (Option<Rec>, Vec<(To, bool)>, u32) = (None, vec![], 0); let (done, saved) = channel::<Saved>();
-    let mut asleep_kept = false;
+    let mut asleep_kept = false; let card = Card::ready();
     let over = loop {
         let (mut f, mut ts, mut s) = (0, 0, None); if let Err(e) = r.ReadSample(VIDEO, 0, None, Some(&mut f), Some(&mut ts), Some(&mut s)) { break Err(e); } if f & 3 != 0 { break Err(HRESULT(0xc00d3ea2u32 as i32).into()); }
         let mut new = false;
@@ -215,9 +215,9 @@ unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn
             // A slider gives many, and only the last one counts.
             Ok(Order::Set(k, v)) => { sets.retain(|s| s.0 != k); sets.push((k, v)); }
             Ok(Order::Burst { to, n, png }) => if rec.is_none() && burst.is_none() && n > 0 { let mut o = lock(told); o.fault = None; o.taken = 0; o.since = Some(Instant::now()); burst = Some(Burst { to, png, left: n, n: 0, going: Arc::default(), all: vec![] }); },
-            Ok(Order::Lapse { to, every }) => if rec.is_none() && burst.is_none() { match Rec::start(&to, w, h, 30, hd, full, false) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = false; o.taken = 0; o.fault = None; lapse = Some((every.max(Duration::from_millis(50)), r.t0)); rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
+            Ok(Order::Lapse { to, every }) => if rec.is_none() && burst.is_none() { match Rec::start(&to, w, h, 30, hd, full, false, card.get()) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = false; o.taken = 0; o.fault = None; lapse = Some((every.max(Duration::from_millis(50)), r.t0)); rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
             Ok(Order::Photo { to, png }) => { lock(told).fault = None; photos.push((to, png)); }
-            Ok(Order::Record { to, sound }) => if rec.is_none() && burst.is_none() { match Rec::start(&to, w, h, size.fps, hd, full, sound) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = sound; o.fault = None; rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
+            Ok(Order::Record { to, sound }) => if rec.is_none() && burst.is_none() { match Rec::start(&to, w, h, size.fps, hd, full, sound, card.get()) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = sound; o.fault = None; rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
             Ok(Order::Stop) => { lapse = None; lock(told).since = None; if let Some(r) = rec.take() { finish(r, &done); } if let Some(b) = burst.take() { b.finish(&done); } }
             Ok(Order::End) | Err(TryRecvError::Disconnected) => { if let Some(r) = rec.take() { finish(r, &done); } if let Some(b) = burst.take() { b.finish(&done); } drop(done); for s in saved.iter() { keep_saved(s, &mut n, told); } return Ok(()); }
             Err(TryRecvError::Empty) => break,
@@ -249,17 +249,38 @@ fn ticks(d: Duration) -> i64 { (d.as_nanos() / 100) as i64 }
 struct Shared { w: IMFSinkWriter, stop: AtomicBool, /** How long the picture is so far. */ upto: AtomicI64 }
 // The sink writer may be used from several threads at once, Windows says so.
 unsafe impl Send for Shared {} unsafe impl Sync for Shared {}
+/// The graphics card, made ready while the picture is already there. Without it each recording takes a second to begin, and the picture stands still meanwhile.
+struct Card(IMFDXGIDeviceManager);
+// Windows made it for use from several threads.
+unsafe impl Send for Card {} unsafe impl Sync for Card {}
+impl Card {
+    unsafe fn new() -> Result<Card> { use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*}; let mut d = None; D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d), None, None)?; let d = d.ok_or(E_FAIL)?; let _ = d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true); let (mut t, mut m) = (0, None); MFCreateDXGIDeviceManager(&mut t, &mut m)?; let m = m.ok_or(E_FAIL)?; m.ResetDevice(&d, t)?; Ok(Card(m)) }
+    /// The first time Windows loads all that it needs for a video. A file in memory, which nothing is ever written to, takes that wait off the first recording.
+    unsafe fn warm(&self) -> Result<()> { let a = attrs()?; a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?; a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?; a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &self.0)?; let m = MFCreateMFByteStreamOnStream(&CreateStreamOnHGlobal(Default::default(), true)?)?; let s = MFCreateSinkWriterFromURL(None, &m, &a)?; Rec::picture(&s, 1920, 1080, 30, true, false).map(|_| ()) }
+    /// On a thread of its own. There is nothing in it until it is ready, and never anything where there is no such card.
+    fn ready() -> Arc<OnceLock<Card>> { let o = Arc::new(OnceLock::new()); let to = o.clone(); std::thread::spawn(move || unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() { if let Ok(c) = Card::new() { let _ = to.set(c); if let Some(c) = to.get() { let _ = c.warm(); } } let _ = MFShutdown(); } }); o }
+}
+/// A file that was begun and didn't come to anything.
+struct Tidy(PathBuf);
+impl Drop for Tidy { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
 struct Rec { /** The locked file, and what its front will say. */ lock: Option<(Arc<Mutex<Sealed>>, Front)>, real: PathBuf, s: Arc<Shared>, t0: Instant, base: Option<i64>, step: i64, last: i64, n: u32, to: PathBuf, part: PathBuf, ear: Option<std::thread::JoinHandle<()>> }
 impl Rec {
-    unsafe fn start(to: &To, w: usize, h: usize, fps: u32, hd: bool, full: bool, sound: bool) -> Result<Rec> {
-        if let Some(d) = to.path.parent() { std::fs::create_dir_all(d)?; } let real = to.real()?; let part = unfinished(&real); let a = attrs()?; a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?; a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-        let (s, lock) = match &to.key { None => (MFCreateSinkWriterFromURL(&HSTRING::from(part.as_os_str()), None, &a)?, None), Some(k) => { let f = Arc::new(Mutex::new(Sealed::new(&part, k).map_err(|_| Error::from(E_FAIL))?)); a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?; (MFCreateSinkWriterFromURL(None, &stream::of(&f)?, &a)?, Some((f, Front { video: true, w: w as u32, h: h as u32, ..to.front() }))) } };
+    /// What goes into the file, and what comes from us.
+    unsafe fn picture(s: &IMFSinkWriter, w: usize, h: usize, fps: u32, hd: bool, full: bool) -> Result<u32> {
         let video = |k: &GUID| -> Result<IMFMediaType> { let t = MFCreateMediaType()?; t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?; t.SetGUID(&MF_MT_SUBTYPE, k)?; t.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | h as u64)?; t.SetUINT64(&MF_MT_FRAME_RATE, (fps as u64) << 32 | 1)?; t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?; t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?; t.SetUINT32(&MF_MT_YUV_MATRIX, if hd { 1 } else { 2 })?; t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, if full { 1 } else { 2 })?; Ok(t) };
         // About 12 million bits a second for full HD with 30 pictures.
-        let o = video(&MFVideoFormat_H264)?; o.SetUINT32(&MF_MT_AVG_BITRATE, ((w * h) as u64 * fps.min(60) as u64 / 5).clamp(1_500_000, 60_000_000) as u32)?; o.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?; let v = s.AddStream(&o)?; s.SetInputMediaType(v, &video(&MFVideoFormat_NV12)?, None)?;
+        let o = video(&MFVideoFormat_H264)?; o.SetUINT32(&MF_MT_AVG_BITRATE, ((w * h) as u64 * fps.min(60) as u64 / 5).clamp(1_500_000, 60_000_000) as u32)?; o.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?; let v = s.AddStream(&o)?; s.SetInputMediaType(v, &video(&MFVideoFormat_NV12)?, None)?; Ok(v)
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn start(to: &To, w: usize, h: usize, fps: u32, hd: bool, full: bool, sound: bool, card: Option<&Card>) -> Result<Rec> { match Rec::make(to, w, h, fps, hd, full, sound, card) { Err(_) if card.is_some() => Rec::make(to, w, h, fps, hd, full, sound, None), r => r } }
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn make(to: &To, w: usize, h: usize, fps: u32, hd: bool, full: bool, sound: bool, card: Option<&Card>) -> Result<Rec> {
+        if let Some(d) = to.path.parent() { std::fs::create_dir_all(d)?; } let real = to.real()?; let part = unfinished(&real); let tidy = Tidy(part.clone()); let a = attrs()?; a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?; a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?; if let Some(c) = card { a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &c.0)?; }
+        let (s, lock) = match &to.key { None => (MFCreateSinkWriterFromURL(&HSTRING::from(part.as_os_str()), None, &a)?, None), Some(k) => { let f = Arc::new(Mutex::new(Sealed::new(&part, k).map_err(|_| Error::from(E_FAIL))?)); a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?; (MFCreateSinkWriterFromURL(None, &stream::of(&f)?, &a)?, Some((f, Front { video: true, w: w as u32, h: h as u32, ..to.front() }))) } };
+        Rec::picture(&s, w, h, fps, hd, full)?;
         let sound = if sound { let pcm = pcm()?; let o = MFCreateMediaType()?; o.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?; o.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?; for (k, n) in [(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16), (&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32), (&MF_MT_AUDIO_NUM_CHANNELS, 2), (&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)] { o.SetUINT32(k, n)?; } let a = s.AddStream(&o)?; s.SetInputMediaType(a, &pcm, None)?; Some(a) } else { None };
         s.BeginWriting()?; let t0 = Instant::now(); let s = Arc::new(Shared { w: s, stop: AtomicBool::new(false), upto: AtomicI64::new(0) }); let ear = sound.map(|a| { let s = s.clone(); std::thread::spawn(move || unsafe { ear(&s, a, t0) }) });
-        Ok(Rec { lock, real, s, t0, base: None, step: 10_000_000 / fps.max(1) as i64, last: -1, n: 0, to: to.path.clone(), part, ear })
+        std::mem::forget(tidy); Ok(Rec { lock, real, s, t0, base: None, step: 10_000_000 / fps.max(1) as i64, last: -1, n: 0, to: to.path.clone(), part, ear })
     }
     fn first(&mut self, f: &Frame) { if let Some((_, o)) = self.lock.as_mut().filter(|o| o.1.thumb.is_empty()) { o.thumb = thumb(f); } }
     unsafe fn frame(&mut self, f: &Frame, ts: i64) -> Result<()> {
@@ -380,6 +401,9 @@ mod tests {
         ms("shown 800x450", &mut || { std::hint::black_box(f.shown(800, 450, true)); }); ms("shown 1400x790", &mut || { std::hint::black_box(f.shown(1400, 790, true)); }); ms("closer", &mut || { std::hint::black_box(f.closer(230)); }); ms("copied", &mut || { std::hint::black_box(f.b.clone()); }); ms("the made-up scene's copy", &mut || { std::hint::black_box(crate::made::scene(1280, 720)); });
         let mut v = crate::page::tests::made_up(true); v.live.on = true; v.live.told.frame = Some(Arc::new(f.clone())); let mut c = crate::gfx::Canvas::new(1.0); c.resize(1280, 800); let q = crate::gfx::R::new(176, 64, 800, 450); ms("drawn alone", &mut || crate::page::picture(&mut c, &v, q)); ms("whole page", &mut || { crate::page::draw(&mut c, &v); });
     }
+    #[test] #[ignore] fn smooth() { unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED); MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap(); let d = dir("smooth"); let t = Instant::now(); let c = Card::ready(); while c.get().is_none() && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); } if let Some(c) = c.get() { c.warm().unwrap(); } eprintln!("the card is ready {:>33.1} ms", t.elapsed().as_secs_f64() * 1000.0); for i in 0..4 { let c = if i == 3 { None } else { c.get() }; let t = Instant::now(); let r = Rec::start(&To { path: d.join(format!("{i}.mp4")), key: None }, 1920, 1080, 30, true, false, true, c).unwrap(); eprintln!("a recording begins, number {} {:>19.1} ms", i + 1, t.elapsed().as_secs_f64() * 1000.0); let _ = r.end(); } let _ = std::fs::remove_dir_all(&d);
+    } }
     #[test] fn chooses_and_names() {
         let s = |w, h, fps| Size { w, h, fps }; let all = [s(3840, 2160, 30), s(1920, 1080, 60), s(1920, 1080, 30), s(1920, 1080, 5), s(1280, 720, 30)]; assert_eq!(best(&all, Size::default()), Some(s(1920, 1080, 30))); assert_eq!(best(&all, s(3840, 2160, 30)), Some(s(3840, 2160, 30))); assert_eq!(best(&[s(1920, 1080, 5), s(1280, 720, 30)], Size::default()), Some(s(1280, 720, 30))); assert_eq!(best(&[s(4000, 3000, 10)], Size::default()), Some(s(4000, 3000, 10))); assert_eq!(best(&[], Size::default()), None);
         assert_eq!((hole(0, 0), hole(0, 100_000), hole(0, 1_500_000), hole(48_000, 10_000_000), hole(50_000, 10_000_000)), (0, 0, 7200, 0, 0));

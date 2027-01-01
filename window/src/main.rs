@@ -23,9 +23,11 @@ fn work(turn: u32, f: impl FnOnce() -> Done + Send + 'static) { std::thread::spa
 fn post(m: u32) { unsafe { PostMessageW(WINDOW.load(SeqCst) as HWND, m, 0, 0); } }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
-struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** The minute last drawn. */ minute: u64, cam: Option<Cam>, /** It was told to let go. */ ending: bool, /** Where the live picture stands. */ pic: Option<R>, /** When the timer takes the picture, and how long the screen flashes. */ due: Option<Instant>, flash: Option<Instant>, /** The slider the mouse holds. */ drag: Option<(Act, R)>, shelf: Shelf }
+struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** The minute last drawn. */ minute: u64, cam: Option<Cam>, /** It was told to let go. */ ending: bool, /** Where the live picture stands. */ pic: Option<R>, /** When the timer takes the picture, and how long the screen flashes. */ due: Option<Instant>, flash: Option<Instant>, /** The slider the mouse holds. */ drag: Option<(Act, R)>, rolls: Option<Roll>, /** It came to a stop: look what is under the mouse. */ under: bool, shelf: Shelf }
 /// The locked pictures, as far as the page doesn't show it.
 struct Shelf { keep: Option<Keep>, file: Option<KeyFile>, /** New ones may be locked with it: nobody changed it, as far as is known. */ sure: bool, /** Only while it is open. */ secret: Option<Arc<Secret>>, /** Made, and not written down yet. */ fresh: Option<(KeyFile, Arc<Secret>)>, film: Option<Player>, turn: u32, /** When somebody last did something here. */ last: Instant, /** How far down the page was before one was shown large. */ back: i32, /** The first half of a sign that comes in two. */ half: u16, /** Enter came while the word before it was still being tried. */ enter: bool, /** The button went down on the pictures: where on the whole page, whether a frame is drawn by now, and what was chosen before. */ band: Option<Band>, /** The list of folders couldn't be read: it is put aside before another one is written. */ torn: bool, /** Japanese and other input by several keys is on: only for the name of a folder. */ ime: bool }
+/// The page on its way: where it is, where it goes, when it moved last.
+struct Roll { at: f32, to: i32, when: Instant }
 struct Band { x: i32, y: i32, on: bool, before: (std::collections::HashSet<std::path::PathBuf>, std::collections::HashSet<u32>), /** It began on a chosen one: they are carried to a folder. */ carry: bool }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
@@ -57,9 +59,21 @@ impl App {
         self.c.told = access::listening().then(Vec::new); let page::Drawn { items, high, pic, need } = page::draw(&mut self.c, &self.v); self.pic = pic; if !need.is_empty() && self.ready(&need) { return self.paint(); } let most = (high - (r.bottom - self.c.px(60.0))).max(0);
         self.v.most = most; self.items = items; if self.v.scroll > most { self.v.scroll = most; return self.paint(); }
         unsafe { let dc = GetDC(self.h); BitBlt(dc, 0, 0, self.c.w, self.c.h, self.c.dc, 0, 0, SRCCOPY); ReleaseDC(self.h, dc); let (c, v, i) = (&mut self.c, &self.v, &self.items); access::drawn(|| Some(page::tree(c, v, i))); }
+        // The page stands again: something else lies under the mouse now.
+        if std::mem::take(&mut self.under) && self.inside { let mut p = POINT::default(); unsafe { GetCursorPos(&mut p); ScreenToClient(self.h, &mut p); } if self.shelf.band.is_some() { self.draw_band(p.x, p.y); } else { let n = self.at(p.x, p.y).map(|i| i.act.clone()); if n != self.v.hover { self.v.hover = n; self.again(); } } }
         let on = self.v.focus == Some(Act::Field(Field::Name)) && self.v.pics.form.is_some(); if on != self.shelf.ime { self.shelf.ime = on; ime(self.h, on); }
         if on { if let Some(r) = self.items.iter().find(|i| i.act == Act::Field(Field::Name)).map(|i| i.r) { use windows_sys::Win32::UI::Input::Ime::*; unsafe { let c = ImmGetContext(self.h); if !c.is_null() { ImmSetCompositionWindow(c, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x: r.x + self.c.px(12.0), y: r.y + self.c.px(8.0) }, rcArea: std::mem::zeroed() }); ImmReleaseContext(self.h, c); } } } }
         if let Some(f) = &mut self.shelf.film { match self.pic.filter(|_| self.v.page == Page::Pics && self.v.pics.view.is_some()) { Some(q) => { f.place(q.x, q.y, q.w, q.h); f.show(true); } None => f.show(false) } }
+    }
+    /// The page glides there, unless Windows is told to leave out such movements.
+    fn roll(&mut self, d: i32) {
+        let on = self.rolls.take().filter(|r| r.at.round() as i32 == self.v.scroll); let to = (on.as_ref().map_or(self.v.scroll, |r| r.to) + d).clamp(0, self.v.most); let mut moves = 1i32; unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut moves as *mut i32 as _, 0); }
+        if moves == 0 { self.v.scroll = to; } else if to != self.v.scroll { self.rolls = Some(Roll { at: on.as_ref().map_or(self.v.scroll as f32, |r| r.at), to, when: on.map_or_else(Instant::now, |r| r.when) }); } self.again();
+    }
+    /// Before each drawing one step of it, in time with the screen. Whatever else moved the page ends it.
+    fn rolling(&mut self) {
+        let Some(mut r) = self.rolls.take() else { return }; if r.at.round() as i32 != self.v.scroll { return; } unsafe { DwmFlush(); } r.to = r.to.clamp(0, self.v.most); let t = r.when.elapsed().as_secs_f32().min(0.05); r.when = Instant::now(); r.at += (r.to as f32 - r.at) * (1.0 - (-t / 0.045).exp());
+        if (r.to as f32 - r.at).abs() < 0.6 { self.v.scroll = r.to; self.under = true; } else { self.v.scroll = r.at.round() as i32; self.rolls = Some(r); }
     }
     fn again(&self) { unsafe { InvalidateRect(self.h, null(), 0); } }
     fn at(&self, x: i32, y: i32) -> Option<&Item> { self.items.iter().rev().find(|i| !i.dead && i.r.has(x, y)) }
@@ -203,8 +217,10 @@ impl App {
     fn film(&mut self) { let Some(f) = &self.shelf.film else { unsafe { KillTimer(self.h, 2); } return; }; f.rest(); let (at, long) = f.time(); let on = f.plays(); if on { self.shelf.last = Instant::now(); unsafe { SetTimer(self.h, 2, 200, None); } } else { unsafe { KillTimer(self.h, 2); } } if f.bad() { self.v.pics.note = "This video can't be played.".into(); } self.v.pics.film = Some((on, at, long, f.ready() && !f.bad())); self.again(); }
     /// Small and large pictures, as large as they are needed now. One that can't be read stays empty. Returns whether to draw again.
     fn ready(&mut self, need: &page::Need) -> bool {
-        let none = || shelf::Pic { w: 0, h: 0, px: vec![] }; let p = &mut self.v.pics; if p.small.len() > 400 { p.small.clear(); }
-        for (i, w, h) in need { if let (Some(h), Some(s)) = (h, p.list.get(*i)) { p.small.insert(*i, (*w, Rc::new(shelf::decode(&s.front.thumb, *w, *h).unwrap_or_else(|_| none())))); } }
+        let none = || shelf::Pic { w: 0, h: 0, px: vec![] }; let p = &mut self.v.pics; // Those far away from here are let go of.
+        if let Some(n) = need.first().filter(|_| p.small.len() > 400) { let n = n.0; p.small.retain(|i, _| i.abs_diff(n) < 200); }
+        let todo: Vec<_> = need.iter().filter_map(|(i, w, h)| Some((*i, *w, (*h)?, &p.list.get(*i)?.front.thumb))).collect();
+        for (i, w, o) in shelf::side_by_side(todo, |(i, w, h, b)| (i, w, shelf::decode(b, w, h).ok())) { p.small.insert(i, (w, Rc::new(o.unwrap_or_else(none)))); }
         if let [(i, w, None), (_, h, None)] = need[..] { let Some(s) = p.list.get(i) else { return false }; let o = if s.front.video { shelf::decode(&s.front.thumb, w, h).ok() } else { self.shelf.secret.as_ref().and_then(|k| shelf::bytes(&s.path, k).ok()).and_then(|b| shelf::decode(&b, w, h).ok()) }; if o.is_none() && !s.front.video { p.note = "It was damaged or changed, and can't be shown.".into(); } p.big = Some((i, w, h, Rc::new(o.unwrap_or_else(none)))); } true
     }
     /// Asked at every key and whenever the window comes to the front: it can be switched on anywhere.
@@ -359,7 +375,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             else if a.v.page == Page::Pics && a.v.menu.is_none() && a.v.pics.stage == Stage::Open && a.v.pics.view.is_none() && lo(l) >= a.c.px(170.0) && (a.c.px(60.0)..a.c.h - a.v.pics.bar(&a.c)).contains(&hi(l)) && !a.v.pics.asks() && a.at(lo(l), hi(l)).is_none_or(|i| matches!(i.act, Act::See(_) | Act::Dir(_))) { let carry = a.v.pics.picking && !held(VK_CONTROL) && !held(VK_SHIFT) && a.at(lo(l), hi(l)).is_some_and(|i| a.v.pics.took(&i.act)); a.shelf.band = Some(Band { x: lo(l), y: hi(l) + a.v.scroll, on: false, before: (a.v.pics.picked.clone(), a.v.pics.picked_dirs.clone()), carry }); SetCapture(h); } }); return 0; }
         WM_CAPTURECHANGED => { with(|a| { a.drag = None; a.end_band(); }); return 0; }
         WM_LBUTTONUP => { if let Some(on) = with(|a| a.shelf.band.is_some().then(|| { let to = a.v.pics.carry.and_then(|c| c.2); let on = a.end_band(); if let Some(to) = to { a.put(to); } on })).flatten() { ReleaseCapture(); if on { return 0; } } if with(|a| a.drag.take().is_some()).unwrap_or(false) { ReleaseCapture(); return 0; } let c = with(|a| { a.v.keys = false; let x = a.at(lo(l), hi(l)).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
-        WM_MOUSEWHEEL => { with(|a| { if a.v.menu.is_none() { let d = (w >> 16) as i16 as i32 * a.c.px(100.0) / 120; a.v.scroll = (a.v.scroll - d).clamp(0, a.v.most); a.again(); } }); return 0; }
+        WM_MOUSEWHEEL => { with(|a| { if a.v.menu.is_none() { let d = (w >> 16) as i16 as i32 * a.c.px(100.0) / 120; a.roll(-d); } }); return 0; }
         WM_KEYDOWN => { let c = with(|a| { a.caps(); let page = a.c.h - a.c.px(120.0); match w as u16 {
             VK_TAB => a.step(GetKeyState(VK_SHIFT as i32) < 0), VK_DOWN | VK_UP if a.v.menu.is_some() => a.step(w as u16 == VK_UP),
             // A space belongs to what is typed.
@@ -370,7 +386,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             0x41 if GetKeyState(VK_CONTROL as i32) < 0 && a.v.page == Page::Pics && a.v.pics.stage == Stage::Open && a.v.pics.view.is_none() && !a.v.pics.asks() => { a.v.pics.picked.clear(); a.v.pics.picked_dirs.clear(); a.act(Act::Many); }
             VK_DELETE if a.v.page == Page::Pics && a.v.pics.stage == Stage::Open && !a.v.pics.asks() => { a.act(Act::Bin); }
             VK_ESCAPE if a.v.menu.is_none() && a.v.page == Page::Pics => { if a.v.pics.view.is_some() { a.act(Act::All); } else if a.v.pics.asks() { a.act(Act::Cancel); } else if a.v.pics.picking { if !a.end_band() { a.act(Act::Pick); } } else if a.v.pics.stage == Stage::Open && a.v.pics.here != folders::TOP { let up = a.v.pics.dirs.up(a.v.pics.here); a.act(Act::Enter(up)); } else if matches!(a.v.pics.stage, Stage::Change | Stage::Show(_)) && !a.v.pics.busy { a.act(Act::Cancel); } }
-            VK_ESCAPE => { a.act(Act::Away); } k => { let d = match k { VK_DOWN => a.c.px(60.0), VK_UP => -a.c.px(60.0), VK_NEXT => page, VK_PRIOR => -page, VK_HOME => -a.v.scroll, VK_END => a.v.most, _ => 0 }; if d != 0 && a.v.menu.is_none() { a.v.scroll = (a.v.scroll + d).clamp(0, a.v.most); a.again(); } }
+            VK_ESCAPE => { a.act(Act::Away); } k => { let d = match k { VK_DOWN => a.c.px(60.0), VK_UP => -a.c.px(60.0), VK_NEXT => page, VK_PRIOR => -page, VK_HOME => -1 << 24, VK_END => 1 << 24, _ => 0 }; if d != 0 && a.v.menu.is_none() { a.roll(d); } }
         } None }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         WM_CHAR => { with(|a| a.letter(w as u16)); return 0; }
         access::WM_ACCESS => { let c = with(|a| match w {
@@ -389,7 +405,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_ACTIVATE => { with(App::caps); access::front(); }
         WM_SETTINGCHANGE => { with(|a| { a.look(); a.again(); }); }
         WM_ERASEBKGND => return 1,
-        WM_PAINT => { let mut p = std::mem::zeroed(); BeginPaint(h, &mut p); with(App::paint); EndPaint(h, &p); return 0; }
+        WM_PAINT => { let mut p = std::mem::zeroed(); BeginPaint(h, &mut p); with(|a| { a.rolling(); a.paint(); if a.rolls.is_some() { a.again(); } }); EndPaint(h, &p); return 0; }
         WM_SIZE => { with(|a| { a.tend(); a.paint(); }); return 0; }
         WM_DPICHANGED => { with(|a| a.c.set_scale((w & 0xffff) as f32 / 96.0)); let r = &*(l as *const RECT); SetWindowPos(h, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE); return 0; }
         WM_GETMINMAXINFO => { let d = GetDpiForWindow(h) as i32; (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 760 * d / 96, y: 560 * d / 96 }; return 0; }
@@ -410,7 +426,7 @@ fn main() { unsafe {
     // In the middle, and never larger than the screen.
     let (title, w, t) = (wide("Sekisho"), (1280 * d / 96).min(sw), (800 * d / 96).min(st)); let h = CreateWindowExW(0, c.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, s.left + (sw - w) / 2, s.top + (st - t) / 2, w, t, null_mut(), null_mut(), me, null()); if h.is_null() { return; }
     WINDOW.store(h as isize, SeqCst); let mut v = View::new(here); v.set = store::Set::read(&store::load("settings.txt")); v.uses = store::uses(&store::load("used.txt")); v.past = record::past();
-    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None, drag: None, shelf: Shelf { keep: None, file: None, sure: false, secret: None, fresh: None, film: None, turn: 0, last: Instant::now(), back: 0, half: 0, enter: false, band: None, torn: false, ime: false } }; a.look(); a.find(); APP.with(|x| *x.borrow_mut() = Some(a));
+    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None, drag: None, rolls: None, under: false, shelf: Shelf { keep: None, file: None, sure: false, secret: None, fresh: None, film: None, turn: 0, last: Instant::now(), back: 0, half: 0, enter: false, band: None, torn: false, ime: false } }; a.look(); a.find(); APP.with(|x| *x.borrow_mut() = Some(a));
     // The shadow and the round corners stay Windows' own.
     let e = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }; DwmExtendFrameIntoClientArea(h, &e); SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER); ShowWindow(h, SW_SHOW);
     ime(h, false); windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(h, 0); keep_asking(); who::watch(|| post(WM_WHO));

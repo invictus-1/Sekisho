@@ -31,11 +31,11 @@ pub fn name() -> Res<String> { Ok(format!("{}.{EXT}", hex(&random::<12>()?))) }
 pub struct Public([u8; 33]);
 impl Public { fn read(b: &[u8]) -> Option<Public> { PublicKey::from_sec1_bytes(b).ok()?; Some(Public(b.try_into().ok()?)) } }
 /// The half that opens. Wiped from memory when it is let go of.
-pub struct Secret(Zeroizing<[u8; 32]>);
+pub struct Secret(Zeroizing<[u8; 32]>, /** Worked out once: every file that is opened asks for it. */ std::sync::OnceLock<Public>);
 impl Secret {
-    pub fn new() -> Res<Secret> { for _ in 0..9 { let b = Zeroizing::new(random::<32>()?); if SecretKey::from_slice(&b[..]).is_ok() { return Ok(Secret(b)); } } Err("Windows gave no random numbers.".into()) }
+    pub fn new() -> Res<Secret> { for _ in 0..9 { let b = Zeroizing::new(random::<32>()?); if SecretKey::from_slice(&b[..]).is_ok() { return Ok(Secret(b, Default::default())); } } Err("Windows gave no random numbers.".into()) }
     fn key(&self) -> SecretKey { SecretKey::from_slice(&self.0[..]).expect("looked at before") }
-    pub fn public(&self) -> Public { Public(self.key().public_key().to_encoded_point(true).as_bytes().try_into().expect("33 bytes")) }
+    pub fn public(&self) -> Public { *self.1.get_or_init(|| Public(self.key().public_key().to_encoded_point(true).as_bytes().try_into().expect("33 bytes"))) }
     /// What only the two of them can work out (ECDH).
     fn with(&self, other: &[u8]) -> Option<Zeroizing<[u8; 32]>> { let p = PublicKey::from_sec1_bytes(other).ok()?.to_projective() * *self.key().to_nonzero_scalar(); Some(Zeroizing::new(p.to_affine().x().into())) }
     fn signer(&self) -> hmac::Key { hmac::Key::new(hmac::HMAC_SHA256, &stir(&self.0[..], b"sekisho key file", &[])[..]) }
@@ -63,7 +63,7 @@ impl Wrap {
     /// Nothing: this isn't the right word.
     fn open(&self, what: &str, word: &str) -> Res<Option<Secret>> {
         let k = aead(&*Wrap::stretch(word, &self.salt, self.cost)?); let mut b = Zeroizing::new(self.sealed); let Ok(m) = k.open_in_place(Nonce::assume_unique_for_key(self.nonce), Aad::from(what), &mut b[..]) else { return Ok(None) };
-        let mut o = Zeroizing::new([0; 32]); o.copy_from_slice(m); SecretKey::from_slice(&o[..]).map_err(|_| DAMAGED)?; Ok(Some(Secret(o)))
+        let mut o = Zeroizing::new([0; 32]); o.copy_from_slice(m); SecretKey::from_slice(&o[..]).map_err(|_| DAMAGED)?; Ok(Some(Secret(o, Default::default())))
     }
     fn write(&self) -> String { format!("{},{},{},{},{},{}", self.cost[0], self.cost[1], self.cost[2], hex(&self.salt), hex(&self.nonce), hex(&self.sealed)) }
     fn read(s: &str) -> Option<Wrap> { let v: Vec<&str> = s.split(',').collect(); let [a, b, c, salt, nonce, sealed] = v[..] else { return None }; Some(Wrap { cost: [a.parse().ok()?, b.parse().ok()?, c.parse().ok()?], salt: unhex(salt)?.try_into().ok()?, nonce: unhex(nonce)?.try_into().ok()?, sealed: unhex(sealed)?.try_into().ok()? }) }
