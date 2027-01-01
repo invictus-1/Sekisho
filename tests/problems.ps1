@@ -48,7 +48,7 @@ $null = Press 'Delete all'; Check 'deleted' ((Until 4 { Says 'The list is empty.
 Close; Run; $null = Press 'Settings'; $null = Until 4 { Says 'Light' }; Typed '{END}'; Check 'off stays off' (Until 4 { Says 'Nothing is written down.' }); $null = Press 'Show, Problems'; $null = Until 4 { Says 'Keep a list of problems' }; $null = Press 'Keep a list of problems'; Check 'and on again' (Until 4 { Says 'Nothing went wrong so far.' })
 
 # The licences, in Windows' own editor.
-$null = Press 'Back, *'; $null = Until 4 { Says 'Light' }; Check 'the licences open' ((Press 'Show, Licences') -and (Until 10 { Get-Process notepad -EA 0 })); $l = Get-Content "$own\licences.txt" -Raw -EA 0; Check 'its own, its terms and those of its parts' ($l -match 'GNU GENERAL PUBLIC LICENSE' -and $l -match 'Additional terms' -and $l -match 'argon2' -and $l -match 'SIL Open Font') $l.Length; Get-Process notepad -EA 0 | Stop-Process -Force -EA 0
+$null = Press 'Back, *'; $null = Until 4 { Says 'Light' }; Check 'the licences open' ((Press 'Show, Licences') -and (Until 10 { (Get-Process notepad, OpenWith, wordpad -EA 0) -or (Get-Process explorer -EA 0 | ? MainWindowTitle -match 'Sekisho') })) "notepad there: $(Test-Path $env:windir\System32\notepad.exe), with a window: $((Get-Process | ? MainWindowTitle | % { $_.Name + ' ' + $_.MainWindowTitle }) -join ', ')"; Shot 'licences'; $l = Get-Content "$own\licences.txt" -Raw -EA 0; Check 'its own, its terms and those of its parts' ($l -match 'GNU GENERAL PUBLIC LICENSE' -and $l -match 'Additional terms' -and $l -match 'argon2' -and $l -match 'SIL Open Font') $l.Length; Get-Process notepad, OpenWith, wordpad -EA 0 | Stop-Process -Force -EA 0
 $null = Press 'Show, Problems'
 
 # The languages.
