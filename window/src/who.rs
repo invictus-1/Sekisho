@@ -56,7 +56,7 @@ fn odd(c: char) -> bool { c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' 
 /// A program's path, and the name it gives itself. That name proves nothing, so the path is always shown with it.
 pub fn program(pid: u32) -> (String, String) {
     let path = unsafe { let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid); let (mut b, mut n) = (vec![0u16; 1024], 1024u32); let ok = !h.is_null() && QueryFullProcessImageNameW(h, 0, b.as_mut_ptr(), &mut n) != 0; if !h.is_null() { CloseHandle(h); } if ok { String::from_utf16_lossy(&b[..n as usize]) } else { String::new() } };
-    if path.is_empty() { return (format!("program {pid}"), format!("Program {pid}")); }
+    if path.is_empty() { return (format!("program {pid}"), crate::fill!("Program {n}", n = pid)); }
     let file: String = path.rsplit('\\').next().unwrap_or("").chars().filter(|c| !odd(*c)).collect(); let name = says(&path).filter(|s| !s.is_empty()).unwrap_or(file); (path, name)
 }
 fn says(path: &str) -> Option<String> { unsafe {

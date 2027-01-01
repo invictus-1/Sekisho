@@ -6,7 +6,7 @@ use windows::{core::*, Win32::Media::{DirectShow::*, MediaFoundation::IMFMediaSo
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Kind { Light, Shutter, Focus, White, Zoom }
 pub const ALL: [Kind; 5] = [Kind::Light, Kind::Shutter, Kind::Focus, Kind::White, Kind::Zoom];
-impl Kind { pub fn name(self) -> &'static str { match self { Kind::Light => "Light", Kind::Shutter => "Shutter", Kind::Focus => "Focus", Kind::White => "White balance", Kind::Zoom => "Zoom" } } }
+impl Kind { pub fn name(self) -> &'static str { match self { Kind::Light => crate::words::tr("Light||how bright, set by hand"), Kind::Shutter => crate::words::tr("Shutter"), Kind::Focus => crate::words::tr("Focus"), Kind::White => crate::words::tr("White balance"), Kind::Zoom => crate::words::tr("Zoom") } } }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Knob { pub kind: Kind, pub min: i32, pub max: i32, pub step: i32, /** What the maker thinks is right. */ pub first: i32, pub now: i32, pub auto: bool, pub can_auto: bool, /** Cut out of the picture, because the camera can't. */ pub ours: bool }
 impl Knob {

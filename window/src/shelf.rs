@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! The locked pictures: where they lie, which there are, and how one is shown or taken out.
-use crate::seal::{self, Front, Keep, Sealed, Secret, EXT, KEY}; use std::{fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}}; use zeroize::Zeroizing;
+use crate::{fill, words::tr, seal::{self, Front, Keep, Sealed, Secret, EXT, KEY}}; use std::{fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}}; use zeroize::Zeroizing;
 use windows::{core::*, Win32::{Graphics::Imaging::*, System::Com::*}};
 
 /// One that could be opened. Newest first in every list.
@@ -35,10 +35,10 @@ pub fn decode(b: &[u8], w: i32, h: i32) -> Result<Pic> { unsafe {
 } }
 /// An ordinary copy, readable by everybody, in the ordinary folder. Never over another file.
 pub fn out(s: &Shot, k: &Secret, to: &Path) -> std::result::Result<PathBuf, String> {
-    let no = |e: io::Error| match e.raw_os_error() { Some(112 | 39) => "There is no room left on the drive.".into(), _ if e.kind() == io::ErrorKind::InvalidData => "It was damaged or changed.".into(), _ => format!("It couldn't be copied: {e}") }; fs::create_dir_all(to).map_err(no)?; let (mut f, _) = Sealed::open(&s.path, k).map_err(no)?;
+    let no = |e: io::Error| { crate::problems::note(crate::problem_list::Problem::CopyOut, &e); match e.raw_os_error() { Some(112 | 39) => tr("There is no room left on the drive.").into(), _ if e.kind() == io::ErrorKind::InvalidData => tr("It was damaged or changed.").into(), _ => fill!("It couldn't be copied: {e}", e = e) } }; fs::create_dir_all(to).map_err(no)?; let (mut f, _) = Sealed::open(&s.path, k).map_err(no)?;
     // The name comes out of a file: nothing in it may lead to another folder.
     let n: String = s.front.name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect(); let n = Path::new(if n.trim_matches(['.', ' ']).is_empty() { "Picture" } else { &n }).to_path_buf(); let (stem, ext) = (n.file_stem().unwrap_or_default().to_string_lossy().to_string(), n.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default());
-    for i in 1..1000 { let p = to.join(if i == 1 { format!("{stem}{ext}") } else { format!("{stem} ({i}){ext}") }); let mut o = match fs::OpenOptions::new().write(true).create_new(true).open(&p) { Ok(o) => o, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(no(e)) }; return match io::copy(&mut f, &mut o).and_then(|_| o.sync_all()) { Ok(()) => Ok(p), Err(e) => { drop(o); let _ = fs::remove_file(&p); Err(no(e)) } }; } Err("It couldn't be copied.".into())
+    for i in 1..1000 { let p = to.join(if i == 1 { format!("{stem}{ext}") } else { format!("{stem} ({i}){ext}") }); let mut o = match fs::OpenOptions::new().write(true).create_new(true).open(&p) { Ok(o) => o, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(no(e)) }; return match io::copy(&mut f, &mut o).and_then(|_| o.sync_all()) { Ok(()) => Ok(p), Err(e) => { drop(o); let _ = fs::remove_file(&p); Err(no(e)) } }; } Err(tr("It couldn't be copied.").into())
 }
 /// Into Windows' Recycle Bin, still locked. Where there is none, Windows asks first.
 /// All of them in one go, so that it asks once at most. Returns those that are gone from here.

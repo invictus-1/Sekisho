@@ -3,7 +3,7 @@
 //! Putting Sekisho on this PC and taking it away. The setup is Sekisho itself: called "Sekisho-Setup" it opens the setup's window, and installing
 //! writes that same file, and the gate that lies inside it, into Program Files. The window runs as the person; one start of this file with Windows'
 //! yes does what needs an administrator. If anything fails, camera and microphone are never left switched off without a gate that can open them.
-use sekisho::win::{record, service, setup, text, wide, with_rights}; use std::{fs, path::{Path, PathBuf}, ptr::{null, null_mut}, time::{Duration, Instant}};
+use sekisho::win::{record, service, setup, text, wide, with_rights}; use crate::words::{key, tr}; use std::{fs, path::{Path, PathBuf}, ptr::{null, null_mut}, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::*, Storage::FileSystem::GetFinalPathNameByHandleW, System::{Com::*, Registry::*, SystemInformation::GetSystemWindowsDirectoryW, Threading::*}, UI::{Shell::*, WindowsAndMessaging::*}};
 
 static GATE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gate"));
@@ -38,16 +38,19 @@ pub fn work(way: Way, desktop: bool, forget: bool, quiet: bool, step: impl FnMut
     // The files count, not only the number: a scanner can take one away again.
     let code = if code == Some(DONE) && installed() != (way == Way::Install) { Some(if way == Way::Install { COPY } else { LEFT }) } else { code };
     if quiet && seen && way == Way::Install && code.is_some() && installed() { start(); }
-    if way == Way::Remove && code == Some(DONE) && forget { self::forget(); } code
+    if way == Way::Remove && code == Some(DONE) { problems_too(); if forget { self::forget(); } } code
 }
 /// Something is on though its gate is closed: then the last page must not say that everything is off.
 pub fn on_still() -> bool { sekisho::win::pipe::ask("status").and_then(|s| crate::page::stands(&s)).is_none_or(|k| k.iter().any(|k| !k.open && k.on > 0)) }
-pub const STILL: &str = "The gate runs, but not everything went off yet. Open Sekisho: its page Gate says what is still on.";
+pub const STILL: &str = key("The gate runs, but not everything went off yet. Open Sekisho: its page Gate says what is still on.");
 /// The installed Sekisho, always as the person: with a yes still on this program, Windows' own desktop starts it.
 pub fn start() -> bool { let Some(p) = place() else { return false }; if with_rights() { windows().is_some_and(|w| std::process::Command::new(w.join("explorer.exe")).arg(p).spawn().is_ok()) } else { std::process::Command::new(p).spawn().is_ok() } }
 fn windows() -> Option<PathBuf> { let mut b = [0u16; 260]; (unsafe { GetSystemWindowsDirectoryW(b.as_mut_ptr(), 260) } != 0).then(|| PathBuf::from(text(&b))) }
 /// What this person set and who used the camera. Never the key of the locked pictures: without it only the recovery key would be left, and they stay.
 fn forget() { if let Some(d) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Sekisho")) { for n in ["settings.txt", "settings.new", "used.txt", "used.new"] { let _ = fs::remove_file(d.join(n)); } let _ = fs::remove_dir(d); } }
+
+/// The problem log always goes: the three files it has, then its folder if nothing else is in it. With an administrator's rights nothing behind a link.
+fn problems_too() { use std::os::windows::fs::MetadataExt; if let Some(d) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Sekisho")) { let p = d.join("Problems"); if [&d, &p].iter().any(|d| fs::symlink_metadata(d).is_ok_and(|m| m.file_attributes() & 0x400 != 0)) { return; } for n in ["problems.txt", "problems.tmp", "open.txt"] { let _ = fs::remove_file(p.join(n)); } let _ = fs::remove_dir(p); } }
 
 /// Starts this same file with Windows' yes and waits for it. Nothing: Windows got no yes.
 fn with_yes(args: &str, mut step: impl FnMut(usize)) -> Option<u32> { unsafe {
@@ -63,16 +66,16 @@ fn with_yes(args: &str, mut step: impl FnMut(usize)) -> Option<u32> { unsafe {
 
 /// What to say when it didn't all work.
 pub fn explain(code: Option<u32>, way: Way) -> &'static str { match (code, way) {
-    (Some(DONE), _) => "", (None, _) => "Nothing was changed: Windows didn't get your yes.",
-    (Some(OPEN), _) => "Nothing was changed: Sekisho is still open. Close it, then try again.",
-    (Some(FOLDER), _) => "Nothing was changed: Sekisho's folder in Program Files leads somewhere else, or can't be read.",
-    (Some(COPY), _) => "Sekisho couldn't be put into Program Files. A virus scanner may have stopped it. Your camera and microphone work as before.",
-    (Some(LISTED), _) => "Sekisho is there, but Windows didn't take it into its list of apps. Try again.",
-    (Some(GONE), _) => "The gate didn't start, so it was taken away again. Your camera and microphone are switched on. Restart the PC, then try again.",
-    (Some(OLDER), _) => "The gate couldn't be renewed, so the older one goes on. Restart the PC, then try again.",
-    (Some(BACK), _) => "Something didn't switch on again, so nothing was removed. Restart the PC, then try again. By hand: Device Manager, right-click the camera or the microphone, Enable device.",
-    (Some(LEFT), _) => "Some of Sekisho couldn't be removed. Camera and microphone are switched on. Restart the PC, then try again.",
-    (Some(_), Way::Install) => "It stopped before it was done. A virus scanner may have ended it. Try again.", (Some(_), Way::Remove) => "It stopped before it was done. A virus scanner may have ended it. Try again.",
+    (Some(DONE), _) => "", (None, _) => tr("Nothing was changed: Windows didn't get your yes."),
+    (Some(OPEN), _) => tr("Nothing was changed: Sekisho is still open. Close it, then try again."),
+    (Some(FOLDER), _) => tr("Nothing was changed: Sekisho's folder in Program Files leads somewhere else, or can't be read."),
+    (Some(COPY), _) => tr("Sekisho couldn't be put into Program Files. A virus scanner may have stopped it. Your camera and microphone work as before."),
+    (Some(LISTED), _) => tr("Sekisho is there, but Windows didn't take it into its list of apps. Try again."),
+    (Some(GONE), _) => tr("The gate didn't start, so it was taken away again. Your camera and microphone are switched on. Restart the PC, then try again."),
+    (Some(OLDER), _) => tr("The gate couldn't be renewed, so the older one goes on. Restart the PC, then try again."),
+    (Some(BACK), _) => tr("Something didn't switch on again, so nothing was removed. Restart the PC, then try again. By hand: Device Manager, right-click the camera or the microphone, Enable device."),
+    (Some(LEFT), _) => tr("Some of Sekisho couldn't be removed. Camera and microphone are switched on. Restart the PC, then try again."),
+    (Some(_), Way::Install) => tr("It stopped before it was done. A virus scanner may have ended it. Try again."), (Some(_), Way::Remove) => tr("It stopped before it was done. A virus scanner may have ended it. Try again."),
 } }
 
 // ---- the administrator's part ----
@@ -123,7 +126,7 @@ fn list(exe: &Path) -> bool { unsafe {
     RegCloseKey(k); ok
 } }
 fn link(at: &Path, exe: &Path) -> bool {
-    use windows::{core::{Interface, PCWSTR as P}, Win32::{System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED}, UI::Shell::{IShellLinkW, ShellLink}}}; let w = |p: &Path| wide(&p.to_string_lossy()); let (a, x, d, s) = (w(at), w(exe), w(exe.parent().unwrap_or(exe)), wide("Camera and microphone, only when you say so"));
+    use windows::{core::{Interface, PCWSTR as P}, Win32::{System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED}, UI::Shell::{IShellLinkW, ShellLink}}}; let w = |p: &Path| wide(&p.to_string_lossy()); let (a, x, d, s) = (w(at), w(exe), w(exe.parent().unwrap_or(exe)), wide(tr("Camera and microphone, only when you say so")));
     unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); (|| { let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?; l.SetPath(P(x.as_ptr()))?; l.SetWorkingDirectory(P(d.as_ptr()))?; l.SetDescription(P(s.as_ptr()))?; l.cast::<IPersistFile>()?.Save(P(a.as_ptr()), true) })().is_ok() && at.is_file() }
 }
 

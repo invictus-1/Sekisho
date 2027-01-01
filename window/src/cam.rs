@@ -2,7 +2,7 @@
 
 //! The camera itself: a live picture, photos, and video with sound. It runs in a thread of its own, only as long as
 //! somebody looks at it, and lets go of the camera when that ends. Nothing is written but what was asked for.
-use crate::{hand::{Hand, Kind, Knob, Was}, seal::{self, Front, Public, Sealed}, stream}; use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst}, mpsc::*, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use crate::{problem_list::Problem, problems::{note, Detail}, words::tr, hand::{Hand, Kind, Knob, Was}, seal::{self, Front, Public, Sealed}, stream}; use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst}, mpsc::*, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 use windows::{core::*, Win32::{Foundation::RPC_E_CHANGED_MODE, Graphics::Imaging::*, Media::MediaFoundation::*, System::Com::{StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2}, *}}};
 
 /// A whole picture as the camera gives it: light for each point, colour for each four (NV12).
@@ -33,7 +33,7 @@ impl Cam {
     /// Calls with every new picture, and when something else is new.
     pub fn start(want: Want, call: impl Fn() + Send + 'static) -> Cam {
         let (tx, rx) = channel(); let told = Arc::new(Mutex::new(Told::default())); let t = told.clone();
-        std::thread::spawn(move || { let r = unsafe { run(&want, &rx, &t, &call) }; let mut o = lock(&t); o.over = true; o.frame = None; o.since = None; if let Err(e) = r { o.fault = Some(why(&e)); } drop(o); call(); });
+        std::thread::spawn(move || { let r = unsafe { run(&want, &rx, &t, &call) }; let mut o = lock(&t); o.over = true; o.frame = None; o.since = None; if let Err(e) = r { let c = e.code().0 as u32; if !matches!(c, 0x80070490 | 0xc00d3ea2 | 0xc00d3e85 | 0x8007001f | 0x80070037) { note(Problem::Camera, Detail::System(c as i32)); } o.fault = Some(why(&e)); } drop(o); call(); });
         Cam { told, tx }
     }
     pub fn told(&self) -> Told { lock(&self.told).clone() }
@@ -55,9 +55,9 @@ impl Drop for Cam { fn drop(&mut self) { self.end(); } }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 const NO_CAMERA: HRESULT = HRESULT(0x80070490u32 as i32);
 fn why(e: &Error) -> &'static str { match e.code().0 as u32 {
-    0x80070490 => "There is no camera.", 0x80070005 => "Windows' own privacy settings keep the camera from Sekisho.", 0xc00d3ea2 | 0xc00d3e85 | 0x8007001f | 0x80070037 => "The camera went off.",
-    0xc00d3ea3 | 0xc00d3704 | 0x80070020 | 0x800700aa => "Another program holds the camera for itself.", 0x80070070 => "There is no room left on the drive.", _ => "The camera gave no picture." } }
-fn why_not(e: &Error) -> &'static str { match e.code().0 as u32 { 0x80070070 | 0x80070027 => "There is no room left on the drive.", 0x80070005 => "Windows doesn't let it save in that folder.", _ => "It couldn't be saved." } }
+    0x80070490 => tr("There is no camera."), 0x80070005 => tr("Windows' own privacy settings keep the camera from Sekisho."), 0xc00d3ea2 | 0xc00d3e85 | 0x8007001f | 0x80070037 => tr("The camera went off."),
+    0xc00d3ea3 | 0xc00d3704 | 0x80070020 | 0x800700aa => tr("Another program holds the camera for itself."), 0x80070070 => tr("There is no room left on the drive."), _ => tr("The camera gave no picture.") } }
+fn why_not(e: &Error) -> &'static str { note(Problem::Save, Detail::System(e.code().0)); match e.code().0 as u32 { 0x80070070 | 0x80070027 => tr("There is no room left on the drive."), 0x80070005 => tr("Windows doesn't let it save in that folder."), _ => tr("It couldn't be saved.") } }
 type Saved = std::result::Result<PathBuf, &'static str>;
 
 // ---- colours ----
@@ -186,7 +186,7 @@ struct Burst { to: To, png: bool, left: u32, n: u32, /** On their way to the dri
 impl Burst {
     /// Not more at once than fit into memory: then it leaves one out, and takes the next.
     fn frame(&mut self, f: &Arc<Frame>) -> bool { if self.going.load(SeqCst) < 8 { self.n += 1; self.left -= 1; self.going.fetch_add(1, SeqCst); let (f, g, png, n) = (f.clone(), self.going.clone(), self.png, format!("{:03}.{}", self.n, if self.png { "png" } else { "jpg" })); let group = self.to.front().name; let path = if self.to.key.is_some() { self.to.path.with_file_name(format!("{group} {n}")) } else { self.to.path.join(n) }; let to = To { path, key: self.to.key }; self.all.push(std::thread::spawn(move || { let r = save(&f, &to, png, &group).map_err(|e| why_not(&e)); g.fetch_sub(1, SeqCst); r })); } self.left == 0 }
-    fn finish(self, done: &Sender<Saved>) { let done = done.clone(); std::thread::spawn(move || { let (mut good, mut bad) = (0, None); for t in self.all { match t.join().unwrap_or(Err("It couldn't be saved.")) { Ok(()) => good += 1, Err(e) => bad = Some(e) } } if good > 0 { let _ = done.send(Ok(self.to.path)); } if let Some(e) = bad { let _ = done.send(Err(e)); } }); }
+    fn finish(self, done: &Sender<Saved>) { let done = done.clone(); std::thread::spawn(move || { let (mut good, mut bad) = (0, None); for t in self.all { match t.join().unwrap_or(Err(tr("It couldn't be saved."))) { Ok(()) => good += 1, Err(e) => bad = Some(e) } } if good > 0 { let _ = done.send(Ok(self.to.path)); } if let Some(e) = bad { let _ = done.send(Err(e)); } }); }
 }
 #[allow(clippy::too_many_arguments)]
 unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn Fn(), names: Vec<String>, name: String, src: &IMFMediaSource, hand: &Hand) -> Result<()> {

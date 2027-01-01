@@ -2,7 +2,7 @@
 
 //! Folders of the locked pictures. They exist only in one list, which is locked like a picture: on the drive all files lie side by side, and nobody
 //! sees a name. To move a thousand pictures is one small write. Without the list no picture is lost, they only lie side by side again.
-use crate::seal::{self, Front, Public, Sealed, Secret}; use std::{collections::{BTreeMap, HashMap, HashSet}, fs, io::{Read, Write}, path::Path};
+use crate::{seal::{self, Front, Public, Sealed, Secret}, words::tr}; use std::{collections::{BTreeMap, HashMap, HashSet}, fs, io::{Read, Write}, path::Path};
 
 pub const FILE: &str = "folders.locked";
 /// The one that holds everything.
@@ -12,7 +12,7 @@ const DEEP: usize = 20;
 pub struct Folders { /** In which one it lies, and its name. */ all: BTreeMap<u32, (u32, String)>, /** By the file's own name. Of files that are gone too: one that comes back from the bin lies where it was. */ of: HashMap<String, u32> }
 impl Folders {
     pub fn read(d: &Path, s: &Secret) -> Result<Folders, String> {
-        let p = d.join(FILE); if !p.exists() { return Ok(Folders::default()); } let bad = || "The list of your folders can't be read. All pictures are still here, side by side.".to_string(); let (mut f, _) = Sealed::open(&p, s).map_err(|_| bad())?; let mut t = zeroize::Zeroizing::new(String::new()); f.read_to_string(&mut t).map_err(|_| bad())?; Folders::from(&t).ok_or_else(bad)
+        let p = d.join(FILE); if !p.exists() { return Ok(Folders::default()); } let bad = || tr("The list of your folders can't be read. All pictures are still here, side by side.").to_string(); let (mut f, _) = Sealed::open(&p, s).map_err(|_| bad())?; let mut t = zeroize::Zeroizing::new(String::new()); f.read_to_string(&mut t).map_err(|_| bad())?; Folders::from(&t).ok_or_else(bad)
     }
     fn from(t: &str) -> Option<Folders> {
         let mut o = Folders::default(); let mut l = t.lines(); if l.next()? != "folders=1" { return None; }
@@ -24,10 +24,10 @@ impl Folders {
     /// Beside it first, then in its place: whoever pulls the plug has the old list or the new one.
     pub fn write(&self, d: &Path, to: &Public) -> Result<(), String> {
         let part = d.join(format!("unfinished {}", seal::name()?)); let r = (|| { let mut s = Sealed::new(&part, to)?; s.write_all(self.text().as_bytes()).and_then(|_| s.finish(&Front::default())).map_err(|e| e.to_string())?; drop(s); fs::rename(&part, d.join(FILE)).map_err(|e| e.to_string()) })();
-        r.map_err(|_| { let _ = fs::remove_file(&part); "The folders couldn't be saved. Is the drive full?".into() })
+        r.map_err(|_| { crate::problems::note(crate::problem_list::Problem::Folders, crate::problems::Detail::None); let _ = fs::remove_file(&part); tr("The folders couldn't be saved. Is the drive full?").into() })
     }
     pub fn of(&self, file: &str) -> u32 { self.of.get(file).copied().filter(|i| self.all.contains_key(i)).unwrap_or(TOP) }
-    pub fn name(&self, id: u32) -> &str { self.all.get(&id).map_or("Pictures", |f| &f.1) }
+    pub fn name(&self, id: u32) -> &str { self.all.get(&id).map_or(tr("Pictures"), |f| &f.1) }
     pub fn up(&self, id: u32) -> u32 { self.all.get(&id).map_or(TOP, |f| f.0) }
     pub fn there(&self, id: u32) -> bool { id == TOP || self.all.contains_key(&id) }
     /// Those that lie in this one, by name.
@@ -39,14 +39,14 @@ impl Folders {
     /// All of them as they lie in each other, and how deep.
     pub fn tree(&self) -> Vec<(u32, usize)> { let mut o = vec![]; let mut v = vec![(TOP, 0)]; while let Some((i, n)) = v.pop() { o.push((i, n)); v.extend(self.under(i).into_iter().rev().map(|k| (k, n + 1))); } o }
     fn good(&self, name: &str, up: u32, me: u32) -> Result<String, String> {
-        let n: String = name.trim().chars().filter(|c| !c.is_control()).collect(); if n.is_empty() { return Err("It needs a name.".into()); } if n.chars().count() > 80 { return Err("That name is too long.".into()); }
-        if self.all.iter().any(|f| *f.0 != me && f.1.0 == up && f.1.1.to_lowercase() == n.to_lowercase()) { return Err("There is one with this name already.".into()); } Ok(n)
+        let n: String = name.trim().chars().filter(|c| !c.is_control()).collect(); if n.is_empty() { return Err(tr("It needs a name.").into()); } if n.chars().count() > 80 { return Err(tr("That name is too long.").into()); }
+        if self.all.iter().any(|f| *f.0 != me && f.1.0 == up && f.1.1.to_lowercase() == n.to_lowercase()) { return Err(tr("There is one with this name already.").into()); } Ok(n)
     }
-    pub fn add(&mut self, up: u32, name: &str) -> Result<u32, String> { let n = self.good(name, up, TOP)?; if self.way(up).len() > DEEP { return Err("That is too deep.".into()); } let id = self.all.keys().last().map_or(1, |i| i + 1); self.all.insert(id, (up, n)); Ok(id) }
+    pub fn add(&mut self, up: u32, name: &str) -> Result<u32, String> { let n = self.good(name, up, TOP)?; if self.way(up).len() > DEEP { return Err(tr("That is too deep.").into()); } let id = self.all.keys().last().map_or(1, |i| i + 1); self.all.insert(id, (up, n)); Ok(id) }
     pub fn call(&mut self, id: u32, name: &str) -> Result<(), String> { let n = self.good(name, self.up(id), id)?; if let Some(f) = self.all.get_mut(&id) { f.1 = n; } Ok(()) }
     /// Files and folders go into another one. What has the same name there gets a number.
     pub fn put(&mut self, files: impl IntoIterator<Item = String>, ids: &HashSet<u32>, to: u32) -> Result<(), String> {
-        if self.inside(ids.iter().copied()).contains(&to) { return Err("A folder can't go into itself.".into()); } let low = ids.iter().map(|i| { let all = self.inside([*i]); all.iter().map(|k| self.way(*k).len()).max().unwrap_or(0) + 1 - self.way(*i).len() }).max().unwrap_or(0); if self.way(to).len() + low > DEEP + 1 { return Err("That is too deep.".into()); }
+        if self.inside(ids.iter().copied()).contains(&to) { return Err(tr("A folder can't go into itself.").into()); } let low = ids.iter().map(|i| { let all = self.inside([*i]); all.iter().map(|k| self.way(*k).len()).max().unwrap_or(0) + 1 - self.way(*i).len() }).max().unwrap_or(0); if self.way(to).len() + low > DEEP + 1 { return Err(tr("That is too deep.").into()); }
         for i in ids { if self.up(*i) == to { continue; } let was = self.name(*i).to_string(); let n = (1..).map(|n| if n == 1 { was.clone() } else { format!("{was} ({n})") }).find(|n| !self.all.values().any(|f| f.0 == to && f.1.to_lowercase() == n.to_lowercase())).unwrap_or(was); if let Some(f) = self.all.get_mut(i) { *f = (to, n); } }
         for f in files { if to == TOP { self.of.remove(&f); } else { self.of.insert(f, to); } } Ok(())
     }

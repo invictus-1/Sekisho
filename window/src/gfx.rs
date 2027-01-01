@@ -288,7 +288,7 @@ impl Canvas {
     fn family(&self, fam: Fam) -> (bool, HSTRING) { match fam { Fam::Sans => (true, "Zakki Sans".into()), Fam::Sign => (false, "Yu Mincho".into()) } }
     fn weight_of(&self, f: &Font) -> DWRITE_FONT_WEIGHT { DWRITE_FONT_WEIGHT(if f.bold { 600 } else { 400 }) }
     /// Places text. `width` is where it wraps, if it does; `line` how high each row is; `tab` how wide a tab is. Sizes in points.
-    pub fn place(&mut self, s: &[u16], font: Font, looks: &[Look], width: Option<f32>, line: f32, tab: f32) -> Text { self.place_in("en-us", s, font, looks, width, line, tab) }
+    pub fn place(&mut self, s: &[u16], font: Font, looks: &[Look], width: Option<f32>, line: f32, tab: f32) -> Text { self.place_in(crate::words::lang().locale(), s, font, looks, width, line, tab) }
     /// The place says which letters Chinese and Japanese signs get, as they share their numbers.
     #[allow(clippy::too_many_arguments)]
     fn place_in(&mut self, tongue: &str, s: &[u16], font: Font, looks: &[Look], width: Option<f32>, line: f32, tab: f32) -> Text {
@@ -415,7 +415,7 @@ impl Canvas {
     /// Text for the interface, placed once and then kept.
     fn say(&mut self, font: Font, s: &str, width: Option<f32>, line: f32) -> Rc<Text> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        let tongue = "en-us"; (tongue, font.fam, font.px.to_bits(), font.bold, font.italic, width.map(|w| w.to_bits()), line.to_bits(), s).hash(&mut h);
+        let tongue = crate::words::lang().locale(); (tongue, font.fam, font.px.to_bits(), font.bold, font.italic, width.map(|w| w.to_bits()), line.to_bits(), s).hash(&mut h);
         let key = h.finish();
         if let Some(t) = self.said.get(&key) { return t.clone(); }
         if self.said.len() > 600 { self.said.clear(); }

@@ -1,0 +1,38 @@
+{
+ "{n} files can't be opened with your key. They may be damaged, or come from another PC.": [
+  "1 file can't be opened with your key. It may be damaged, or come from another PC.",
+  "{n} files can't be opened with your key. They may be damaged, or come from another PC."
+ ],
+ "{n} hours": [
+  "1 hour",
+  "{n} hours"
+ ],
+ "{n} minutes": [
+  "1 minute",
+  "{n} minutes"
+ ],
+ "{n} pictures": [
+  "1 picture",
+  "{n} pictures"
+ ],
+ "{n} pictures and videos": [
+  "1 picture or video",
+  "{n} pictures and videos"
+ ],
+ "{n} programs are using it now.": [
+  "1 program is using it now.",
+  "{n} programs are using it now."
+ ],
+ "{n} seconds": [
+  "1 second",
+  "{n} seconds"
+ ],
+ "{n} times": [
+  "once",
+  "{n} times"
+ ],
+ "{n} written down, without names.": [
+  "1 written down, without names.",
+  "{n} written down, without names."
+ ]
+}

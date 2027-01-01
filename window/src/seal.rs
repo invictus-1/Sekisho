@@ -11,7 +11,7 @@
 //! it is, and holds a small picture of it. Each slot is bound to its place. The key comes from both keys (ECDH on P-256, HKDF-SHA-256).
 //! Version 1 stays readable for good: `an_old_one_still_opens`.
 use argon2::{Algorithm, Argon2, Params, Version}; use p256::{elliptic_curve::{point::AffineCoordinates, sec1::ToEncodedPoint}, PublicKey, SecretKey}; use ring::{aead::*, hkdf, hmac, rand::{SecureRandom, SystemRandom}};
-use std::{fs::{File, OpenOptions}, io::{self, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}}; use zeroize::Zeroizing;
+use crate::{fill, words::{key, tr}}; use std::{fs::{File, OpenOptions}, io::{self, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}}; use zeroize::Zeroizing;
 
 const MARK: &[u8; 8] = b"SEKISHO\x01"; const HEAD: u64 = 64; const PIECE: usize = 65_536; const SLOT: u64 = (12 + PIECE + 16) as u64;
 /// How the files end, and what the sealed key is called.
@@ -19,9 +19,9 @@ pub const EXT: &str = "sekisho"; pub const KEY: &str = "key.txt";
 /// It has to stand up to somebody who has the files and all the time in the world.
 pub const SHORTEST: usize = 10;
 pub type Res<T> = Result<T, String>;
-const DAMAGED: &str = "The key file of the locked pictures is damaged.";
+const DAMAGED: &str = key("The key file of the locked pictures is damaged.");
 
-fn random<const N: usize>() -> Res<[u8; N]> { let mut b = [0; N]; SystemRandom::new().fill(&mut b).map_err(|_| "Windows gave no random numbers.")?; Ok(b) }
+fn random<const N: usize>() -> Res<[u8; N]> { let mut b = [0; N]; SystemRandom::new().fill(&mut b).map_err(|_| tr("Windows gave no random numbers."))?; Ok(b) }
 pub fn hex(b: &[u8]) -> String { b.iter().map(|b| format!("{b:02x}")).collect() }
 fn unhex(s: &str) -> Option<Vec<u8>> { if s.len() % 2 != 0 || !s.is_ascii() { return None; } (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect() }
 /// A name that says nothing about what is in it.
@@ -33,7 +33,7 @@ impl Public { fn read(b: &[u8]) -> Option<Public> { PublicKey::from_sec1_bytes(b
 /// The half that opens. Wiped from memory when it is let go of.
 pub struct Secret(Zeroizing<[u8; 32]>, /** Worked out once: every file that is opened asks for it. */ std::sync::OnceLock<Public>);
 impl Secret {
-    pub fn new() -> Res<Secret> { for _ in 0..9 { let b = Zeroizing::new(random::<32>()?); if SecretKey::from_slice(&b[..]).is_ok() { return Ok(Secret(b, Default::default())); } } Err("Windows gave no random numbers.".into()) }
+    pub fn new() -> Res<Secret> { for _ in 0..9 { let b = Zeroizing::new(random::<32>()?); if SecretKey::from_slice(&b[..]).is_ok() { return Ok(Secret(b, Default::default())); } } Err(tr("Windows gave no random numbers.").into()) }
     fn key(&self) -> SecretKey { SecretKey::from_slice(&self.0[..]).expect("looked at before") }
     pub fn public(&self) -> Public { *self.1.get_or_init(|| Public(self.key().public_key().to_encoded_point(true).as_bytes().try_into().expect("33 bytes"))) }
     /// What only the two of them can work out (ECDH).
@@ -53,17 +53,17 @@ struct Wrap { cost: [u32; 3], salt: [u8; 16], nonce: [u8; 12], sealed: [u8; 48] 
 impl Wrap {
     fn stretch(secret: &str, salt: &[u8], c: [u32; 3]) -> Res<Zeroizing<[u8; 32]>> {
         // A file can claim anything. More than this would only serve to stop the PC.
-        if c[0] > 1 << 20 || c[1] > 16 || c[2] > 4 { return Err(DAMAGED.into()); }
-        let mut o = Zeroizing::new([0; 32]); Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(c[0], c[1], c[2], Some(32)).map_err(|_| DAMAGED)?).hash_password_into(secret.as_bytes(), salt, &mut o[..]).map_err(|_| "There is not enough memory free to open them.")?; Ok(o)
+        if c[0] > 1 << 20 || c[1] > 16 || c[2] > 4 { return Err(tr(DAMAGED).into()); }
+        let mut o = Zeroizing::new([0; 32]); Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(c[0], c[1], c[2], Some(32)).map_err(|_| tr(DAMAGED))?).hash_password_into(secret.as_bytes(), salt, &mut o[..]).map_err(|_| tr("There is not enough memory free to open them."))?; Ok(o)
     }
     fn new(what: &str, word: &str, s: &Secret) -> Res<Wrap> {
-        let (salt, nonce) = (random()?, random()?); let k = aead(&*Wrap::stretch(word, &salt, COST)?); let mut b = Zeroizing::new(s.0.to_vec()); let t = k.seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(what), &mut b).map_err(|_| "The key couldn't be sealed.")?;
+        let (salt, nonce) = (random()?, random()?); let k = aead(&*Wrap::stretch(word, &salt, COST)?); let mut b = Zeroizing::new(s.0.to_vec()); let t = k.seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(what), &mut b).map_err(|_| tr("The key couldn't be sealed."))?;
         let mut sealed = [0; 48]; sealed[..32].copy_from_slice(&b); sealed[32..].copy_from_slice(t.as_ref()); Ok(Wrap { cost: COST, salt, nonce, sealed })
     }
     /// Nothing: this isn't the right word.
     fn open(&self, what: &str, word: &str) -> Res<Option<Secret>> {
         let k = aead(&*Wrap::stretch(word, &self.salt, self.cost)?); let mut b = Zeroizing::new(self.sealed); let Ok(m) = k.open_in_place(Nonce::assume_unique_for_key(self.nonce), Aad::from(what), &mut b[..]) else { return Ok(None) };
-        let mut o = Zeroizing::new([0; 32]); o.copy_from_slice(m); SecretKey::from_slice(&o[..]).map_err(|_| DAMAGED)?; Ok(Some(Secret(o, Default::default())))
+        let mut o = Zeroizing::new([0; 32]); o.copy_from_slice(m); SecretKey::from_slice(&o[..]).map_err(|_| tr(DAMAGED))?; Ok(Some(Secret(o, Default::default())))
     }
     fn write(&self) -> String { format!("{},{},{},{},{},{}", self.cost[0], self.cost[1], self.cost[2], hex(&self.salt), hex(&self.nonce), hex(&self.sealed)) }
     fn read(s: &str) -> Option<Wrap> { let v: Vec<&str> = s.split(',').collect(); let [a, b, c, salt, nonce, sealed] = v[..] else { return None }; Some(Wrap { cost: [a.parse().ok()?, b.parse().ok()?, c.parse().ok()?], salt: unhex(salt)?.try_into().ok()?, nonce: unhex(nonce)?.try_into().ok()?, sealed: unhex(sealed)?.try_into().ok()? }) }
@@ -85,8 +85,8 @@ impl KeyFile {
     pub fn open(&self, word: &str) -> Res<Option<Secret>> { if let Some(s) = self.password.open(PASSWORD, word)? { return Ok(Some(s)); } let p = plain(word); if p.len() == 24 { self.recovery.open(RECOVERY, &p) } else { Ok(None) } }
     pub fn text(&self) -> String { format!("# The key of the locked pictures of Sekisho, itself locked with your password and with your recovery key.\r\n# Without this file nobody can open them, you included. Keep it together with them, also in a backup.\r\nsekisho=1\n{}proof={}\n", self.body(), hex(&self.proof)) }
     pub fn read(s: &str) -> Res<KeyFile> {
-        let get = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::trim); if get("sekisho").and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v > 1) { return Err("The locked pictures were made by a newer Sekisho. Update this one to open them.".into()); }
-        (|| Some(KeyFile { public: Public::read(&unhex(get("public")?)?)?, turn: get("turn")?.parse().ok()?, password: Wrap::read(get("password")?)?, recovery: Wrap::read(get("recovery")?)?, proof: unhex(get("proof")?)? }))().ok_or(DAMAGED.into())
+        let get = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::trim); if get("sekisho").and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v > 1) { return Err(tr("The locked pictures were made by a newer Sekisho. Update this one to open them.").into()); }
+        (|| Some(KeyFile { public: Public::read(&unhex(get("public")?)?)?, turn: get("turn")?.parse().ok()?, password: Wrap::read(get("password")?)?, recovery: Wrap::read(get("recovery")?)?, proof: unhex(get("proof")?)? }))().ok_or(tr(DAMAGED).into())
     }
 }
 /// The key file and its second copy.
@@ -95,7 +95,7 @@ pub struct Keep { pub at: [PathBuf; 2] }
 impl Keep {
     /// The newest first. Nothing at all: none was ever made. One that is damaged doesn't matter while the other is whole.
     pub fn read(&self) -> Res<Vec<KeyFile>> {
-        let (mut v, mut bad) = (vec![], None); for p in &self.at { let mut s = String::new(); match File::open(p).and_then(|f| f.take(65_536).read_to_string(&mut s)) { Ok(_) => match KeyFile::read(&s) { Ok(k) => v.push(k), Err(e) => bad = Some(e) }, Err(e) if e.kind() == io::ErrorKind::NotFound => {} Err(_) => bad = Some("The key file of the locked pictures can't be read now.".into()) } }
+        let (mut v, mut bad) = (vec![], None); for p in &self.at { let mut s = String::new(); match File::open(p).and_then(|f| f.take(65_536).read_to_string(&mut s)) { Ok(_) => match KeyFile::read(&s) { Ok(k) => v.push(k), Err(e) => bad = Some(e) }, Err(e) if e.kind() == io::ErrorKind::NotFound => {} Err(_) => bad = Some(tr("The key file of the locked pictures can't be read now.").into()) } }
         v.sort_by_key(|k| std::cmp::Reverse(k.turn)); v.dedup(); match bad { Some(e) if v.is_empty() => Err(e), _ => Ok(v) }
     }
     /// The copies that this word opens; of those, the newest that nobody changed. And whether none was without a change.
@@ -104,7 +104,7 @@ impl Keep {
     }
     /// Beside it first, then in its place, and read back: this is the one file that can't be made again.
     pub fn write(&self, k: &KeyFile) -> Res<()> {
-        let no = |e: io::Error| format!("The key file couldn't be saved: {e}"); for p in &self.at { if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(no)?; } let n = p.with_extension("new"); let mut f = File::create(&n).map_err(no)?; f.write_all(k.text().as_bytes()).and_then(|_| f.sync_all()).map_err(no)?; drop(f); std::fs::rename(&n, p).map_err(no)?; if std::fs::read_to_string(p).ok().and_then(|s| KeyFile::read(&s).ok()).as_ref() != Some(k) { return Err("The key file wasn't saved properly.".into()); } } Ok(())
+        let no = |e: io::Error| { crate::problems::note(crate::problem_list::Problem::KeyFile, &e); fill!("The key file couldn't be saved: {e}", e = e) }; for p in &self.at { if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(no)?; } let n = p.with_extension("new"); let mut f = File::create(&n).map_err(no)?; f.write_all(k.text().as_bytes()).and_then(|_| f.sync_all()).map_err(no)?; drop(f); std::fs::rename(&n, p).map_err(no)?; if std::fs::read_to_string(p).ok().and_then(|s| KeyFile::read(&s).ok()).as_ref() != Some(k) { return Err(tr("The key file wasn't saved properly.").into()); } } Ok(())
     }
 }
 
@@ -125,11 +125,11 @@ impl Front {
 }
 /// A file that can be read and written anywhere, like an ordinary one. On the drive there is never anything but sealed pieces.
 pub struct Sealed { f: File, k: LessSafeKey, len: u64, at: u64, /** The piece in `b`. */ now: Option<u64>, b: Zeroizing<Vec<u8>>, dirty: bool, /** So many pieces are on the drive. */ have: u64, write: bool }
-fn changed() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "It was damaged or changed.") }
+fn changed() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, tr("It was damaged or changed.")) }
 impl Sealed {
     fn file(f: File, shared: &[u8], eph: &[u8], to: &[u8], write: bool) -> Sealed { Sealed { f, k: aead(&*stir(shared, b"sekisho file 1", &[eph, to])), len: 0, at: 0, now: None, b: Zeroizing::new(vec![0; PIECE]), dirty: false, have: 0, write } }
     pub fn new(path: &Path, to: &Public) -> Res<Sealed> {
-        let own = Secret::new()?; let shared = own.with(&to.0).ok_or(DAMAGED)?; let eph = own.public().0; let no = |e: io::Error| format!("{e}"); let mut f = OpenOptions::new().read(true).write(true).create_new(true).open(path).map_err(no)?;
+        let own = Secret::new()?; let shared = own.with(&to.0).ok_or(tr(DAMAGED))?; let eph = own.public().0; let no = |e: io::Error| format!("{e}"); let mut f = OpenOptions::new().read(true).write(true).create_new(true).open(path).map_err(no)?;
         let mut h = [0; HEAD as usize]; h[..8].copy_from_slice(MARK); h[8..41].copy_from_slice(&eph); f.write_all(&h).map_err(no)?; Ok(Sealed::file(f, &shared[..], &eph, &to.0, true))
     }
     /// Only to read. It fails if it isn't whole, if anybody changed the front, or if it belongs to another key.
