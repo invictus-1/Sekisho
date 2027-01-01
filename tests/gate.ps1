@@ -39,6 +39,13 @@ function Raw([byte[]]$b) { $c = (New-Object IO.Pipes.NamedPipeClientStream('.', 
 Check 'rubbish is no order' ((Raw ([byte[]](0..40))) -eq 'what'); Check 'nor is something too long' ((Raw ([byte[]](,65 * 400))) -in 'cut off', 'what', '')
 $hold = (New-Object IO.Pipes.NamedPipeClientStream('.', 'Sekisho-gate', [IO.Pipes.PipeAccessRights]'ReadData, WriteData, ReadAttributes, WriteAttributes, Synchronize', [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::Identification, [IO.HandleInheritability]::None)); $hold.Connect(5000); $w = [Diagnostics.Stopwatch]::StartNew(); $s = (& $G status) -join ' '; Check 'a silent asker holds nobody up' ($s -match 'camera closed' -and $w.Elapsed.TotalSeconds -lt 5) "$s $($w.Elapsed.TotalSeconds) s"; $hold.Dispose()
 
+# Others stand in the door without a pause: closing still works, without anybody's rights.
+$null = & $G open camera 5; $null = Until 8 { -not (Off) }
+Set-Content "$C\crowd.ps1" '$e = (Get-Date).AddSeconds(25); while ((Get-Date) -lt $e) { $c = New-Object IO.Pipes.NamedPipeClientStream ".", "Sekisho-gate", ([IO.Pipes.PipeAccessRights]"ReadData, WriteData, ReadAttributes, WriteAttributes, Synchronize"), ([IO.Pipes.PipeOptions]::None), ([Security.Principal.TokenImpersonationLevel]::Identification), ([IO.HandleInheritability]::None); try { $c.Connect(300); Start-Sleep -Milliseconds 350 } catch { } finally { $c.Dispose() } }'
+$crowd = 1..4 | % { Start-Process powershell "-NoProfile -ExecutionPolicy Bypass -File $C\crowd.ps1" -PassThru -WindowStyle Hidden }; Start-Sleep 4; $l = Low 'sc control SekishoGate 129'; Check 'closing works while others crowd the door, and needs no rights' (Until 4 { Off }) $l
+$crowd | % { Stop-Process -Id $_.Id -Force -EA 0 }; Check 'and the gate answers again after that' (Until 8 { (& $G status) -match 'camera closed' })
+$l = Low 'sc control SekishoGate 140'; Check 'no other number does anything' ((Off) -and (& $G status) -match 'camera closed') $l
+
 # Open for a minute
 $s = (& $G open camera 1) -join ' '; $w = [Diagnostics.Stopwatch]::StartNew(); Check 'it opens with a yes' ($s -match 'camera open' -and $s -match 'microphone closed') $s
 Check 'now the camera works' (Until 8 { Sees }); Check 'nothing is written down while it is open' ((Held) -eq 0)

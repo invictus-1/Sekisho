@@ -1,4 +1,6 @@
 {
+ "Licences": "라이선스",
+ "Sekisho is free software under the GNU General Public License, version 3. The parts of others keep their own.": "Sekisho는 GNU General Public License 버전 3을 따르는 자유 소프트웨어입니다. 다른 사람이 만든 부분은 각자의 라이선스를 그대로 따릅니다.",
  "A call that is running loses them. You can open them again right after.": "통화 중이라면 카메라와 마이크가 끊겨요. 설치가 끝나면 바로 다시 열 수 있어요.",
  "A folder can't go into itself.": "폴더를 자기 자신 안에 넣을 수는 없어요.",
  "A program you don't know": "모르는 프로그램",

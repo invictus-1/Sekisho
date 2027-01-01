@@ -50,7 +50,7 @@ fn windows() -> Option<PathBuf> { let mut b = [0u16; 260]; (unsafe { GetSystemWi
 /// locked pictures: without it only the recovery key would be left, and they stay. Their folders go if nothing else is in them.
 fn tidy(all: bool) {
     let Some(d) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Sekisho")) else { return }; let clear = |d: &Path, names: &[&str]| { if let Some(h) = held(d) { for n in names { let _ = fs::remove_file(d.join(n)); } drop(h); let _ = fs::remove_dir(d); } };
-    clear(&d.join("Problems"), &["problems.txt", "problems.tmp", "open.txt"]); if all { clear(&d, &["settings.txt", "settings.new", "used.txt", "used.new"]); }
+    clear(&d.join("Problems"), &["problems.txt", "problems.tmp", "open.txt"]); if all { clear(&d, &["settings.txt", "settings.new", "used.txt", "used.new", "licences.txt"]); }
 }
 /// This folder, held so that nobody can put another one or a link in its place meanwhile. Nothing when it is one already: with an administrator's rights that would reach anywhere.
 fn held(d: &Path) -> Option<fs::File> {

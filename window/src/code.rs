@@ -202,7 +202,8 @@ mod tests {
     #[test] fn anything_may_come() {
         let mut r = 3u32; let mut next = || { r ^= r << 13; r ^= r >> 17; r ^= r << 5; r };
         for n in (21..=177).step_by(4) { let g: Vec<bool> = (0..n * n).map(|_| next() % 2 == 0).collect(); let _ = say(&g, n); } for n in [0, 1, 20, 22, 181] { assert!(say(&vec![true; n * n], n).is_none()); }
-        for v in [1, 9, 10, 26, 27, 40] { for _ in 0..4000 { let d: Vec<u8> = (0..next() % 40).map(|_| next() as u8).collect(); let _ = text(&d, v); } }
+        let more: usize = std::env::var("SEKISHO_MORE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+        for v in [1, 9, 10, 26, 27, 40] { for _ in 0..4000 * more { let d: Vec<u8> = (0..next() % 40).map(|_| next() as u8).collect(); let _ = text(&d, v); } }
         for (w, h) in [(0, 0), (20, 20), (21, 21), (300, 40), (40, 300), (200, 200)] { let _ = read(&(0..w * h).map(|i| if i % 3 == 0 { next() as u8 } else { (next() % 2 * 255) as u8 }).collect::<Vec<_>>(), w, h); } assert!(read(&[1, 2, 3], 100, 100).is_none());
         // Nothing but eyes everywhere.
         let mut p = vec![230u8; 700 * 700]; for (i, v) in p.iter_mut().enumerate() { let (x, y) = (i % 700 % 50 / 5, i / 700 % 50 / 5); if x < 7 && y < 7 && !((x == 1 || x == 5) && (1..6).contains(&y) || (y == 1 || y == 5) && (1..6).contains(&x)) { *v = 20; } } let t = std::time::Instant::now(); assert!(read(&p, 700, 700).is_none()); assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());

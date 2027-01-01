@@ -68,7 +68,7 @@ pub fn stranger(set: &Set, all: &[Use]) -> Option<String> { all.iter().find(|u| 
 pub fn uses(s: &str) -> Vec<Use> { let v: Vec<Use> = s.lines().filter_map(Use::read).collect(); v[v.len().saturating_sub(400)..].to_vec() }
 pub fn lines(v: &[Use]) -> String { v[v.len().saturating_sub(400)..].iter().filter_map(Use::write).collect() }
 
-fn place(name: &str) -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Sekisho").join(name)) }
+pub fn place(name: &str) -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Sekisho").join(name)) }
 pub fn load(name: &str) -> String { place(name).and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default() }
 /// Beside it first, then in its place: never half a file.
 pub fn save(name: &str, s: &str) { if let Some(p) = place(name) { let n = p.with_extension("new"); let _ = p.parent().map(fs::create_dir_all); if let Err(e) = fs::write(&n, s).and_then(|_| fs::rename(&n, &p)) { crate::problems::note(crate::problem_list::Problem::Settings, &e); } } }

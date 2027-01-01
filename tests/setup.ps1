@@ -1,12 +1,12 @@
 # The finished setup with a made-up camera: installing, updating, failing halfway, uninstalling. Only in the throwaway Windows.
-#   python Security/fast/box.py 関所/tests/setup.ps1 Sekisho-Setup.exe probe.exe fakecam.dll       Last line: "0 bad".
+#   python Security/fast/box.py 関所/tests/setup.ps1 Sekisho-Setup.exe Sekisho-Setup-0.1.0.exe probe.exe fakecam.dll       Last line: "0 bad".
 if ($env:USERNAME -ne 'WDAGUtilityAccount') { 'Only in the throwaway Windows.'; exit 1 }
 $ErrorActionPreference = 'Continue'; $script:bad = 0; $C = 'C:\cam'; $clock = [Diagnostics.Stopwatch]::StartNew()
 function Check($what, $ok, $more = '') { if ($ok) { "ok   $what" } else { $script:bad++; "BAD  $what  $more" } }
 function Until($seconds, [scriptblock]$is) { $w = [Diagnostics.Stopwatch]::StartNew(); while ($w.Elapsed.TotalSeconds -lt $seconds) { if (& $is) { return $true }; Start-Sleep -Milliseconds 150 }; $false }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices; public static class W { [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); }'
-md $C -Force | Out-Null; Copy-Item C:\mine\* $C; $setup = (Get-Item "$C\Sekisho-Setup*.exe").FullName; $dir = 'C:\Program Files\Sekisho'; $exe = "$dir\sekisho.exe"; $G = "$dir\Sekisho-gate.exe"
+md $C -Force | Out-Null; Copy-Item C:\mine\* $C; Rename-Item "$C\Sekisho-Setup-0.1.0.exe" old-setup.exe -EA 0; $setup = (Get-Item "$C\Sekisho-Setup*.exe").FullName; $dir = 'C:\Program Files\Sekisho'; $exe = "$dir\sekisho.exe"; $G = "$dir\Sekisho-gate.exe"
 $list = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sekisho'; $lnk = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Sekisho.lnk"; $desk = "$env:PUBLIC\Desktop\Sekisho.lnk"; $own = "$env:LOCALAPPDATA\Sekisho"; $pics = "$([Environment]::GetFolderPath('MyPictures'))\Sekisho\Locked"
 $cam = Start-Process "$C\probe.exe" 'dev 300' -PassThru -NoNewWindow -RedirectStandardOutput "$C\make.txt"; $null = Until 15 { Get-PnpDevice -Class Camera -PresentOnly -EA 0 }
 function Off { (Get-PnpDevice -Class Camera -PresentOnly -EA 0 | Select-Object -First 1).Problem -eq 'CM_PROB_DISABLED' }
@@ -34,6 +34,11 @@ Check 'a linked folder is refused and nothing changed' ($c -eq 13 -and -not (Get
 # Another program took the gate's name: the new gate can't answer. Then nobody may be left without a camera.
 $pipe = New-Object IO.Pipes.NamedPipeServerStream 'Sekisho-gate', 'InOut', 1; $c = Quiet $setup '--quiet'; $pipe.Dispose()
 Check 'a gate that does not run is taken away again with everything, and the camera is on' ($c -eq 15 -and (Gone) -and (Until 5 { -not (Off) })) "$c, $(State), off $(Off)"
+
+"-- files beside it that Windows would like to load"
+md C:\down -Force | Out-Null; foreach ($f in 'mfplat', 'mfsensorgroup', 'mf', 'mfreadwrite', 'd3d11', 'dwrite', 'dwmapi', 'wtsapi32', 'version', 'cfgmgr32', 'imm32', 'bcrypt', 'oleaut32', 'uxtheme', 'cryptbase', 'windowscodecs', 'propsys', 'shcore') { Copy-Item "$env:windir\System32\$f.dll" C:\down }
+function Beside($f, $a) { Copy-Item $f C:\down\s.exe -Force; $p = Go C:\down\s.exe $a; $w = [Diagnostics.Stopwatch]::StartNew(); $v = @(); while ($w.Elapsed.TotalSeconds -lt 6 -and -not $p.HasExited) { try { $p.Refresh(); $v += $p.Modules | % FileName | ? { $_ -like 'C:\down\*.dll' } } catch { }; Start-Sleep -Milliseconds 20 }; if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }; @($v | Sort-Object -Unique) }
+if (Test-Path "$C\old-setup.exe") { $v = Beside "$C\old-setup.exe" ''; Check 'the older setup took them, so this test sees it' ($v.Count -gt 0) }; $v = Beside $setup ''; Check 'the setup takes none of them' ($v.Count -eq 0) ($v -join ', '); $v = Beside $setup '--install 0 1'; Check 'nor does the part with rights' ($v.Count -eq 0) ($v -join ', '); $c = Quiet $setup '--uninstall --quiet'; Check 'gone again' (Gone) "$c, $(State)"
 
 "-- the first time, with its window"
 $p = Go $setup; Check 'the setup opens' (Until 15 { (Win) -ne 0 }); Check 'it says beforehand what happens' ((Until 8 { Says 'Camera and microphone go off' }) -and (Says 'Signing in with your face stops')) (Names); Start-Sleep -Milliseconds 500; Shot 'setup 1 asks'
@@ -69,6 +74,8 @@ Check 'the camera stayed off, and the service runs' ((Off) -and (Svc).State -eq 
 # Somebody holds a file: a scanner, or a program that looks at it.
 Shut; Older; $h = [IO.File]::Open($exe, 'Open', 'Read', 'Read'); $c = Quiet $setup '--quiet'; $h.Dispose(); Check 'the program is held: the old one stays and the gate goes on' ($c -eq 11 -and (Svc).State -eq 'Running' -and (Off) -and (& $G status) -match 'camera closed' -and -not (Same $exe $setup)) "$c, $(State)"
 $h = [IO.File]::Open($G, 'Open', 'Read', 'Read'); $c = Quiet $setup '--quiet'; $h.Dispose(); Check 'the gate is held: the older gate goes on' ($c -eq 17 -and (Svc).State -eq 'Running' -and (Off) -and (& $G status) -match 'camera closed' -and (Get-FileHash $G).Hash -ne $new.Hash) "$c, $(State)"
+# Another program has the gate's name during an update: everything stays closed, and it answers as soon as that one is gone.
+Shut; Older; Stop-Service SekishoGate -Force; $pipe = $null; $null = Until 8 { $script:pipe = try { New-Object IO.Pipes.NamedPipeServerStream 'Sekisho-gate', 'InOut', 1 } catch { $null }; $script:pipe }; $pipe = $script:pipe; Check 'the name is taken' ([bool]$pipe); $c = Quiet $setup '--quiet'; Check 'somebody has its name during an update: it keeps running and all stays off' ($c -eq 18 -and (Svc).State -eq 'Running' -and (Off) -and (Same $exe $setup)) "$c, $(State), off $(Off)"; $pipe.Dispose(); Check 'it answers as soon as the name is free' (Until 10 { (& $G status) -match 'camera closed' }); $c = Quiet $setup '--quiet'; Check 'and the next try is fine' ($c -eq 0) $c
 # Ended in the middle, at several moments.
 foreach ($ms in 30, 60, 75, 90, 105, 120, 150) { $null = Shut; $p = Go $setup '--install 0 1'; Start-Sleep -Milliseconds $ms; $ran = -not $p.HasExited; if ($ran) { $p.Kill(); $p.WaitForExit() }; $s = (Svc).State
   $c = Quiet $setup '--quiet'; Check "ended after $ms ms$(if (-not $ran) { ' (it was done)' }), service $($s): the next try puts it right" ($c -eq 0 -and (Svc).State -eq 'Running' -and (Off) -and (Same $exe $setup) -and (Get-FileHash $G).Hash -eq $new.Hash -and @(Get-ChildItem $dir).Count -eq 3) "$c, $(State)" }

@@ -24,7 +24,7 @@ pub enum Menu { /** How long one of the three ways in opens. */ Times(usize), Ca
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 pub enum Mode { #[default] Photo, Video, Burst, Lapse, /** A sheet of paper, made straight. */ Sheet, /** What a QR code says. Nothing is taken. */ Code }
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
-pub enum Act { Min, Max, Quit, Page(Page), /** From the problems to the settings. Not the same as the one on the left: two alike can't be told apart by a screen reader. */ Home, /** One of the three ways in. */ Open(usize), Menu(Menu), Time(usize, u16), Away, Close(bool, bool), Know(String), Forget(String), Look(Look), /** Nothing: as Windows. */ Lang(Option<Lang>), Strict, ForgetUses, /** The list of problems: kept or not, copied, emptied. */ Keeps, Report, Wipe,
+pub enum Act { Min, Max, Quit, Page(Page), /** From the problems to the settings. Not the same as the one on the left: two alike can't be told apart by a screen reader. */ Home, /** One of the three ways in. */ Open(usize), Menu(Menu), Time(usize, u16), Away, Close(bool, bool), Know(String), Forget(String), Look(Look), /** Nothing: as Windows. */ Lang(Option<Lang>), Strict, ForgetUses, /** Sekisho's own licence and those of its parts. */ Licences, /** The list of problems: kept or not, copied, emptied. */ Keeps, Report, Wipe,
     /** The live picture on and off. */ Live, Dark, Mode(Mode), Shoot, /** Moved by hand, by itself again, or back to where it was. */ Hand(Hand), Auto(Hand), Burst(u8), Every(u8), Camera(String), Size(Size), Png(bool), Timer(u8), Grid, Mirror, Sound, Folder, /** What the code said, into the clipboard. */ Copy,
     /** The locked pictures: a field to type into, going on from there, and back. */ Field(Field), /** What is typed is shown, or not. */ Bare, Go, Cancel, Change, LockNow, See(usize), /** Choosing many begins or ends, and all of them at once. */ Pick, Many, /** A folder: clicked, opened from elsewhere, made, called something else. */ Dir(u32), /** Chosen or not, while many are being chosen: the folder itself always opens. */ Tick(u32), Enter(u32), NewDir, Call, /** The chosen ones should go elsewhere, and there. */ Move, Put(u32), /** To the one before or after it. */ Step(bool), All, Out, Bin, /** Only the folders go, not what is in them. */ Melt, Play, Seek, /** New ones are locked. */ Locked, /** In the setup. */ Set(setup_page::Do) }
 pub struct Item { /** What of it is seen, and all of it. */ pub r: R, pub whole: R, pub act: Act, pub role: Role, pub name: String, pub dead: bool, pub chosen: Option<bool>, pub on: Option<bool>, /** Of a slider: what it says, and where it stands from 0 to 1. */ pub value: Option<(String, f32)> }
@@ -431,7 +431,9 @@ fn settings(p: &mut Pen, r: R) -> i32 {
     let s = tr("When the gate was open stays: only an administrator can change that."); let dead = !v.uses.iter().any(|u| u.to.is_some()); let bw = p.c.width(BODY, tr("Clear")) + p.p(30.0); let w = r.w - 2 * d - bw - p.p(14.0); let sh = p.c.words_h(SMALL, w, 19.0, s);
     let b = R::new(r.x, y, r.w, p.p(40.0) + sh + p.p(15.0)); p.c.boxed(b, 14.0, t.card, t.line, 1.0); p.button(b.right() - d, b.y + (b.h - p.p(35.0)) / 2, tr("Clear"), tr("who used it"), false, dead, Act::ForgetUses);
     p.c.text(STRONG, R::new(b.x + d, b.y + p.p(14.0), w, p.p(24.0)), t.ink, tr("The list of who used it")); p.c.words(SMALL, R::new(b.x + d, b.y + p.p(40.0), w, sh), t.mut_, 19.0, s);
-    trouble::door(p, r, b.bottom() + gap)
+    y = trouble::door(p, r, b.bottom() + gap) + gap;
+    let s = tr("Sekisho is free software under the GNU General Public License, version 3. The parts of others keep their own."); let bw = p.c.width(BODY, tr("Show")) + p.p(30.0); let w = r.w - 2 * d - bw - p.p(14.0); let sh = p.c.words_h(SMALL, w, 19.0, s); let b = R::new(r.x, y, r.w, p.p(40.0) + sh + p.p(15.0)); p.c.boxed(b, 14.0, t.card, t.line, 1.0); p.button(b.right() - d, b.y + (b.h - p.p(35.0)) / 2, tr("Show"), tr("Licences"), false, false, Act::Licences);
+    p.c.text(STRONG, R::new(b.x + d, b.y + p.p(14.0), w, p.p(24.0)), t.ink, tr("Licences")); p.c.words(SMALL, R::new(b.x + d, b.y + p.p(40.0), w, sh), t.mut_, 19.0, s); b.bottom()
 }
 
 /// The window in words, for screen readers.
@@ -484,6 +486,18 @@ pub mod tests {
     /// What the window does after drawing: makes ready what is missing, and draws again.
     fn whole(c: &mut Canvas, v: &mut View) -> Drawn { let d = draw(c, v); if d.need.is_empty() { return d; } use std::rc::Rc; let f = crate::cam::Frame { w: 1280, h: 720, b: crate::made::scene(1280, 720), hd: true, full: false }; let pic = |w: i32, h: i32| Rc::new(crate::shelf::Pic { w, h, px: f.shown(w as usize, h as usize, false) });
         if let [(i, w, None), (_, h, None)] = d.need[..] { v.pics.big = Some((i, w, h, pic(w, h))); } else { for (i, w, h) in &d.need { let h = h.unwrap(); let w2 = (h * 16 / 9).min(*w); v.pics.small.insert(*i, (*w, pic(w2, h))); } } c.told = c.told.is_some().then(Vec::new); draw(c, v) }
+    /// The pictures of README.md, all made up: `SEKISHO_PICTURES=folder cargo test for_the_page -- --ignored`
+    #[test] #[ignore] fn for_the_page() {
+        use crate::{cam::Frame, made::{scene, table}, shelf::Pic}; use std::{rc::Rc, sync::Arc}; let out = std::path::PathBuf::from(std::env::var_os("SEKISHO_PICTURES").unwrap()); let small = |v: &mut View, c: &mut Canvas| { let d = draw(c, v); for (n, (i, w, h)) in d.need.iter().enumerate() {
+            // The same hills at other hours, and now and then a letter or a code.
+            let mut f = if n % 7 == 3 { table(1280, 720, n % 2 == 0) } else { Frame { w: 1280, h: 720, b: scene(1280, 720), hd: true, full: false } }; if n % 7 != 3 { let (day, u) = ([0, -46, 24, -18, 38, -30][n % 6], [0, 22, -14, 10, -22, 30][n % 6]); for (k, y) in f.b.iter_mut().enumerate() { let d = if k < 1280 * 720 { day } else if k % 2 == 0 { u } else { -u / 2 }; *y = (*y as i32 + d).clamp(16, 235) as u8; } }
+            let h = h.unwrap(); let w2 = (h * 16 / 9).min(*w); v.pics.small.insert(*i, (*w, Rc::new(Pic { w: w2, h, px: f.shown(w2 as usize, h as usize, false) }))); } };
+        let calm = |v: &mut View| { v.lock = Some([Stand { open: true, left: 840, held: 0, on: 1 }, Stand { open: false, left: 0, held: 1, on: 0 }]); v.uses.clear(); v.live.told.saved = None; };
+        for (name, n) in [("camera", 0), ("code", 1), ("gate", 2), ("pictures", 3)] {
+            let mut v = made_up(n != 3); match n { 0 | 1 => { live(&mut v, false); calm(&mut v); v.set.grid = false; v.live.told.names.truncate(1); let f = table(1280, 720, n == 1); if n == 0 { v.live.mode = Mode::Sheet; v.live.frame = crate::paper::find(&f); } else { v.live.mode = Mode::Code; let (s, q) = crate::code::read(&f.b, 1280, 720).unwrap(); (v.live.code, v.live.frame) = (s, Some(q)); } v.live.told.frame = Some(Arc::new(f)); } 2 => v.page = Page::Gate, _ => { shelf(&mut v, 23); let p = &mut v.pics; p.known = true; for (k, n) in ["Trips", "Letters", "夏祭り"].into_iter().enumerate() { let d = p.dirs.add(0, n).unwrap(); let f: Vec<_> = p.list[12 + k * 3..14 + k * 3].iter().map(|s| s.file()).collect(); p.dirs.put(f, &Default::default(), d).unwrap(); } p.arrange(vec![]); } }
+            v.dark = true; let mut c = Canvas::new(1.5); c.resize(1920, 1200); small(&mut v, &mut c); whole(&mut c, &mut v); c.png(&out.join(format!("{name}.png")));
+        }
+    }
     /// The colours on the page are the camera's own, whatever lies under them, and what is drawn alone is the same as with all the rest.
     #[test] fn the_picture_is_the_cameras() { for dark in [true, false] {
         let mut v = made_up(true); live(&mut v, false); v.dark = dark; let mut c = Canvas::new(1.0); c.resize(1280, 800); let q = draw(&mut c, &v).pic.unwrap(); assert!(q.w > 700 && q.w * 9 / 16 - q.h < 3, "{q:?}"); let all = c.grab(c.full()).1; let want = v.live.told.frame.as_ref().unwrap().shown(q.w as usize, q.h as usize, false);
@@ -520,8 +534,8 @@ pub mod tests {
     }
     /// Every state, both looks, four sizes: nothing loses its end, nothing that can be pressed lies on another, and every one has a name.
     fn troubles(v: &mut View, n: usize) {
-        use crate::{problem_list::Problem, problems::Shown}; v.page = Page::Trouble; v.trouble.on = true; v.trouble.list = Problem::ALL.iter().cycle().take(n).enumerate().map(|(i, p)| { let (place, what, fix) = p.words(); Shown { when: format!("2027-01-{:02} 16:40", 28 - i), version: "0.1.0".into(), place, what, fix, code: *p as u16, detail: if i % 2 == 0 { "Windows error 5".into() } else { String::new() }, spot: "main.rs 120".into(), times: i as u32 % 3 + 1 } }).collect();
-        v.trouble.report = format!("Sekisho 0.1.0, Windows 10.0.26300\n{}", v.trouble.list.iter().map(|e| format!("\n{}  Sekisho {}\n{}: {}\ncode {}, {}\n", e.when, e.version, e.place, e.what, e.code, e.spot)).collect::<String>());
+        use crate::{problem_list::Problem, problems::Shown}; v.page = Page::Trouble; v.trouble.on = true; v.trouble.list = Problem::ALL.iter().cycle().take(n).enumerate().map(|(i, p)| { let (place, what, fix) = p.words(); Shown { when: format!("2027-01-{:02} 16:40", 28 - i), version: "1.0.0".into(), place, what, fix, code: *p as u16, detail: if i % 2 == 0 { "Windows error 5".into() } else { String::new() }, spot: "main.rs 120".into(), times: i as u32 % 3 + 1 } }).collect();
+        v.trouble.report = format!("Sekisho 1.0.0, Windows 10.0.26300\n{}", v.trouble.list.iter().map(|e| format!("\n{}  Sekisho {}\n{}: {}\ncode {}, {}\n", e.when, e.version, e.place, e.what, e.code, e.spot)).collect::<String>());
     }
     #[test] fn every_page() {
         let out = std::env::var_os("SEKISHO_PICTURES").map(std::path::PathBuf::from); let mut states = states();

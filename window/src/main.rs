@@ -27,6 +27,8 @@ struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HI
 /// The locked pictures, as far as the page doesn't show it.
 struct Shelf { keep: Option<Keep>, file: Option<KeyFile>, /** New ones may be locked with it: nobody changed it, as far as is known. */ sure: bool, /** Only while it is open. */ secret: Option<Arc<Secret>>, /** Made, and not written down yet. */ fresh: Option<(KeyFile, Arc<Secret>)>, film: Option<Player>, turn: u32, /** When somebody last did something here. */ last: Instant, /** How far down the page was before one was shown large. */ back: i32, /** The first half of a sign that comes in two. */ half: u16, /** Enter came while the word before it was still being tried. */ enter: bool, /** The button went down on the pictures: where on the whole page, whether a frame is drawn by now, and what was chosen before. */ band: Option<Band>, /** A folder was opened here just now: the second half of a double click counts for nothing. */ entered: Option<(Instant, i32, i32)>, /** The list of folders couldn't be read: it is put aside before another one is written. */ torn: bool, /** Japanese and other input by several keys is on: only for the name of a folder. */ ime: bool }
 /// The page on its way: where it is, where it goes, when it moved last.
+/// Sekisho's own licence with its terms, and those of what it is built with. The last part is made by licenses/make.py.
+const LICENCES: &str = concat!(include_str!("../../LICENSE"), "\n\n", include_str!("../../ADDITIONAL-TERMS.md"), "\n\n", include_str!("../licenses/THIRD-PARTY.txt"));
 type Sought = (Mode, Option<[(f64, f64); 4]>, Option<String>);
 /// What was found in the last picture, and whether somebody is looking.
 static FOUND: Mutex<Option<Sought>> = Mutex::new(None); static SEEKS: AtomicBool = AtomicBool::new(false);
@@ -115,6 +117,10 @@ impl App {
             Act::Forget(p) => { self.v.set.known.retain(|k| *k != p); self.keep(); }
             Act::Keeps => { let on = !problems::is_on(); let ok = problems::set_on(on); self.v.trouble = page::trouble::ask(); if !ok { self.v.say = tr("That didn't work, so it stays as it was. Is there room on the drive?").into(); } }
             Act::Home => { self.act(Act::Page(Page::Set)); }
+            Act::Licences => if let Some(f) = store::place("licences.txt") { let _ = f.parent().map(std::fs::create_dir_all); if std::fs::write(&f, LICENCES.replace('\r', "").replace('\n', "\r\n")).is_ok() { unsafe {
+                // Windows' own editor by its full path: what opens text files otherwise is anybody's to choose.
+                let mut s = [0u16; 300]; let n = windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(s.as_mut_ptr(), 300) as usize; if n > 0 && n < 280 { let e = wide(&format!("{}\\notepad.exe", String::from_utf16_lossy(&s[..n]))); let a = wide(&format!("\"{}\"", f.to_string_lossy())); ShellExecuteW(self.h, wide("open").as_ptr(), e.as_ptr(), a.as_ptr(), null(), SW_SHOWNORMAL); }
+            } } },
             Act::Wipe => { let ok = problems::clear(); self.v.trouble = page::trouble::ask(); self.v.say = if ok { tr("The list is empty.") } else { tr("The list couldn't be deleted. Another program may have the file open. Try again.") }.into(); }
             Act::Report => { let ok = unsafe { copied(self.h, &problems::report()) }; if !ok { note(Problem::Clipboard, Detail::None); self.v.trouble = page::trouble::ask(); } self.v.say = if ok { tr("The report is copied.") } else { tr("Couldn't copy it. Another program may be using the clipboard. Try again.") }.into(); }
             Act::Lang(l) => { self.v.set.lang = l; choose(l); self.v.pics.note.clear(); self.picked(Menu::Lang); self.tip(); }

@@ -1,4 +1,6 @@
 {
+ "Licences": "许可证",
+ "Sekisho is free software under the GNU General Public License, version 3. The parts of others keep their own.": "Sekisho 是自由软件，采用 GNU 通用公共许可证第 3 版。他人的部分保留各自的许可证。",
  "A call that is running loses them. You can open them again right after.": "正在进行的通话会失去它们。之后马上就可以重新打开。",
  "A folder can't go into itself.": "文件夹不能放进它自己里面。",
  "A program you don't know": "你不认识的程序",

@@ -1,4 +1,6 @@
 {
+ "Licences": "Лицензии",
+ "Sekisho is free software under the GNU General Public License, version 3. The parts of others keep their own.": "Sekisho — свободная программа под лицензией GNU General Public License, версия 3. У чужих частей остаются их собственные.",
  "A call that is running loses them. You can open them again right after.": "Если сейчас идёт звонок, он останется без них. Сразу после этого их можно снова открыть.",
  "A folder can't go into itself.": "Папку нельзя переместить в саму себя.",
  "A program you don't know": "Незнакомая программа",
