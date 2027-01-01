@@ -14,7 +14,7 @@ pub enum Form { New, Call(u32) }
 #[derive(Default)]
 pub struct Pics {
     pub stage: Stage, /** What is being typed, of each field. */ pub typed: [Zeroizing<String>; 4], /** What is typed can be read. */ pub bare: bool, /** Caps Lock is on. */ pub caps: bool, /** It works on it. */ pub busy: bool, /** What went wrong, or what was done. */ pub note: String,
-    /** So many locked files there are. */ pub count: usize, /** Those in the open folder. */ pub list: Vec<Shot>, /** All others. */ pub rest: Vec<Shot>, pub dirs: Folders, /** The folders are read. */ pub known: bool, /** The open one. */ pub here: u32, /** So many pictures lie in each, with all below. */ pub holds: HashMap<u32, usize>, pub form: Option<Form>, /** Where to? is being asked. */ pub to: bool, /** So many it can't open. */ pub bad: usize, /** The one that is shown large. */ pub view: Option<usize>, pub big: Option<(usize, i32, i32, Rc<Pic>)>, pub small: HashMap<usize, (i32, Rc<Pic>)>,
+    /** So many locked files there are. */ pub count: usize, /** Those in the open folder. */ pub list: Vec<Shot>, /** All others. */ pub rest: Vec<Shot>, pub dirs: Folders, /** The folders are read. */ pub known: bool, /** The open one. */ pub here: u32, /** So many pictures lie in each, with all below. */ pub holds: HashMap<u32, usize>, pub form: Option<Form>, /** Where to? is being asked. */ pub to: bool, /** Whether to delete folders with something in them is being asked. */ pub sure: bool, /** Where the right button was pressed, and on what. What it is for is chosen, also while nobody is choosing many. */ pub spot: Option<(i32, i32, Act)>, /** So many it can't open. */ pub bad: usize, /** The one that is shown large. */ pub view: Option<usize>, pub big: Option<(usize, i32, i32, Rc<Pic>)>, pub small: HashMap<usize, (i32, Rc<Pic>)>,
     /** Many are being chosen, and these are. */ pub picking: bool, pub picked: HashSet<PathBuf>, pub picked_dirs: HashSet<u32>, /** The one clicked last: with Shift everything from there on. */ pub from: Option<Act>, /** They are being carried, the mouse is here, and over this folder. */ pub carry: Option<(i32, i32, Option<u32>)>, /** The frame drawn with the mouse, from corner to corner, as on the whole page. */ pub band: Option<[i32; 4]>,
     /** Of the video: whether it plays, where it is, how long it is, and whether there is a picture of it. */ pub film: Option<(bool, f64, f64, bool)>,
 }
@@ -23,7 +23,7 @@ impl Pics {
     pub fn shut(&mut self) { self.leave(); self.stage = if matches!(self.stage, Stage::New | Stage::Broken(_)) { self.stage.clone() } else { Stage::Shut }; self.forget(); self.list.clear(); self.rest.clear(); self.dirs = Folders::default(); self.known = false; self.here = TOP; self.holds.clear(); self.form = None; self.small.clear(); self.big = None; self.view = None; self.film = None; self.bad = 0; self.busy = false; self.note.clear(); }
     pub fn forget(&mut self) { self.typed = Default::default(); self.bare = false; }
     /// Nothing is chosen any more.
-    pub fn leave(&mut self) { self.picking = false; self.picked.clear(); self.picked_dirs.clear(); self.from = None; self.band = None; self.carry = None; self.to = false; }
+    pub fn leave(&mut self) { self.picking = false; self.picked.clear(); self.picked_dirs.clear(); self.from = None; self.band = None; self.carry = None; self.to = false; self.sure = false; }
     /// Everything in its folder, newest first.
     pub fn arrange(&mut self, mut all: Vec<Shot>) {
         all.append(&mut self.list); all.append(&mut self.rest); shelf::in_order(&mut all); if !self.dirs.there(self.here) { self.here = TOP; } self.small.clear(); self.big = None; self.from = None; self.holds.clear();
@@ -48,7 +48,15 @@ impl Pics {
     /// All, or none when all are chosen already.
     pub fn every(&mut self) { self.picking = true; self.note.clear(); let d = self.dirs.under(self.here); if self.chosen() == self.list.len() + d.len() { self.picked.clear(); self.picked_dirs.clear(); } else { self.picked = self.list.iter().map(|s| s.path.clone()).collect(); self.picked_dirs = d.into_iter().collect(); } }
     /// A name or a place is asked for, in place of the pictures.
-    pub fn asks(&self) -> bool { self.form.is_some() || self.to }
+    pub fn asks(&self) -> bool { self.form.is_some() || self.to || self.sure }
+    /// Whether there is another folder to go to, and whether that is of no use now.
+    fn goes(&self) -> Option<bool> { let all: Vec<u32> = self.dirs.tree().into_iter().map(|d| d.0).filter(|d| *d != TOP && *d != self.here).collect(); let no = self.dirs.inside(self.picked_dirs.iter().copied()); (!all.is_empty()).then(|| self.chosen() == 0 || self.busy || !self.known || all.iter().all(|d| no.contains(d))) }
+    /// What the right button offers for the chosen ones.
+    pub fn offers(&self) -> Vec<(&'static str, Act)> {
+        if self.chosen() == 0 { return vec![]; } let mut o = vec![]; let dir = self.picked_dirs.iter().next().copied().filter(|_| self.chosen() == 1); let one = self.picked_dirs.is_empty() && self.tiles().iter().filter(|t| self.has(t.0)).count() == 1;
+        if let Some(d) = dir { o.push(("Open", Act::Enter(d))); o.push(("Rename", Act::Call)); } if let (true, false, Some(i)) = (one, self.picking, (0..self.list.len()).find(|i| self.has(*i))) { o.push(("Open", Act::See(i))); } if !self.picking { o.push(("Select", Act::Pick)); }
+        if self.goes() == Some(false) { o.push(("Move to folder", Act::Move)); } if self.here != TOP { o.push(("Move to main", Act::Put(TOP))); } o.push(("Delete", Act::Bin)); o
+    }
     /// So high is the bar at the bottom while many are being chosen.
     pub fn bar(&self, c: &Canvas) -> i32 { if self.picking && self.view.is_none() && self.stage == Stage::Open && !self.asks() { c.px(64.0) } else { 0 } }
     /// The next one to look at.
@@ -97,7 +105,7 @@ pub fn draw(p: &mut Pen, r: R, need: &mut Need, pic: &mut Option<R>) -> i32 {
         }
         Stage::Shut => { let y = head(p, r, "Pictures", &if s.count == 0 { "Locked. There is nothing in it yet.".to_string() } else { format!("{}, locked.", many(s.count)) }); panel(p, r, y, |p, x, y, w, _| { let mut y = field(p, x, y, w, "Password or recovery key", Field::Word) + p.p(4.0); y = say(p, x, y, w, caps, t.ink); y = say(p, x, y, w, &note, t.acc); buttons(p, x, y, &[(if s.busy { "Opening" } else { "Open" }, Act::Go, s.busy), (bare, Act::Bare, false)]) }) }
         Stage::Broken(why) => { let y = head(p, r, "Pictures", "They can't be opened now."); panel(p, r, y, |p, x, y, w, _| say(p, x, y, w, &format!("{why} It is called key.txt and lies beside your locked pictures. Put it back from a copy of that folder, then start Sekisho again. Until then nothing new is saved, so that nothing lies there unlocked."), t.ink)) }
-        Stage::Open => match s.view.filter(|i| *i < s.list.len()) { Some(i) => one(p, r, i, need, pic), None => match s.form { Some(f) => form(p, r, f), None if s.to => place(p, r), None => grid(p, r, need) } },
+        Stage::Open => match s.view.filter(|i| *i < s.list.len()) { Some(i) => one(p, r, i, need, pic), None => match s.form { Some(f) => form(p, r, f), None if s.to => place(p, r), None if s.sure => sure(p, r), None => grid(p, r, need) } },
     }
 }
 fn form(p: &mut Pen, r: R, f: Form) -> i32 {
@@ -112,6 +120,15 @@ fn place(p: &mut Pen, r: R) -> i32 {
         let name = if i == TOP { "Main list".to_string() } else { s.dirs.name(i).to_string() }; let told = p.c.told.take(); fit_(p, BODY, R::new(x + p.p(32.0), y, b.right() - x - p.p(40.0), b.h), c, &if i == s.here { format!("{name}, they are here now") } else { name.clone() }); p.c.told = told; p.ring(b, &a); p.add(b, a, Role::Button, name).dead = dead; y += b.h + p.p(2.0);
     } y
 }
+/// Folders with something in them: whether that goes too.
+fn sure(p: &mut Pen, r: R) -> i32 {
+    let s = &p.v.pics; let t = p.t; let one = s.picked_dirs.len() == 1; let only = s.picked.is_empty(); let n = s.files().len(); let about = match s.picked_dirs.iter().next() { Some(d) if one && only => format!("In {}: {}.", s.dirs.name(*d), many(n)), _ => format!("{} selected, with {} altogether.", s.chosen(), many(n)) };
+    let y = head(p, r, if !only { "Delete all of them?" } else if one { "Delete the folder?" } else { "Delete the folders?" }, &about); let (them, it, folder) = if one { ("it", "the folder", "Only the folder") } else { ("them", "the folders", "Only the folders") };
+    panel(p, r, y, |p, x, y, w, _| {
+        let mut y = say(p, x, y, w, "All pictures and videos go to Windows' Recycle Bin, still locked.", t.ink); if only { y = say(p, x, y, w, &format!("Or only {it}: then what is in {them} stays, and lies in {} afterwards.", if s.here == TOP { "the main list" } else { s.dirs.name(s.here) }), t.mut_); }
+        let b: Vec<_> = [("Delete all", Act::Bin, s.busy)].into_iter().chain(only.then_some((folder, Act::Melt, s.busy))).chain([("Cancel", Act::Cancel, false)]).collect(); buttons(p, x, y, &b)
+    })
+}
 fn grid(p: &mut Pen, r: R, need: &mut Need) -> i32 {
     let (v, t) = (p.v, p.t); let s = &v.pics; let tiles = s.tiles(); let dirs = s.dirs.under(s.here); let gap = p.p(14.0); let top = r.y;
     let low = s.bar(p.c); let about = if !s.note.is_empty() && !s.picking { s.note.clone() } else if s.busy { "Opening".into() } else if s.here != TOP { if s.list.is_empty() && dirs.is_empty() { "Nothing in it yet. Select pictures, then press Move to folder.".into() } else { many(s.holds.get(&s.here).copied().unwrap_or(0)) + " in it." } } else if s.list.is_empty() && dirs.is_empty() { "Nothing yet. What you take is locked and lands here.".into() } else { format!("{}. They lock again when you are away for 5 minutes.", many(s.list.len() + s.rest.len())) };
@@ -120,9 +137,11 @@ fn grid(p: &mut Pen, r: R, need: &mut Need) -> i32 {
     // Out of a folder: to be pressed, or things are dropped on it.
     let mut x = r.right(); if s.picking && s.here != TOP { let a = Act::Put(TOP); let e = x; x = p.button(x, y, "Move to main", "", false, s.chosen() == 0 || s.busy || !s.known, a); if s.carry.is_some() { p.c.ring(R::new(x, y, e - x, p.p(35.0)), 8.0, t.gold, if s.carry.is_some_and(|c| c.2 == Some(TOP)) { 3.0 } else { 1.0 }); } x -= p.p(8.0); }
     // Into one that is chosen from the list, if there is another one. Things dropped on it ask for the folder, too.
-    let all: Vec<u32> = s.dirs.tree().into_iter().map(|d| d.0).filter(|d| *d != TOP && *d != s.here).collect(); let no = s.dirs.inside(s.picked_dirs.iter().copied()); let folder = (s.picking && !all.is_empty()).then(|| s.chosen() == 0 || s.busy || !s.known || all.iter().all(|d| no.contains(d))); let away = y < p.p(60.0);
+    let folder = s.goes().filter(|_| s.picking); let away = y < p.p(60.0);
     if let (Some(dead), false) = (folder, away) { let e = x; x = p.button(x, y, "Move to folder", "", false, dead, Act::Move); if let Some(c) = s.carry.filter(|_| !dead) { let b = R::new(x, y, e - x, p.p(35.0)); p.c.ring(b, 8.0, t.gold, if b.has(c.0, c.1) { 3.0 } else { 1.0 }); } x -= p.p(8.0); }
-    if !s.picking && !(s.list.is_empty() && dirs.is_empty()) { x = p.button(x, y, "Select", "", false, false, Act::Pick) - p.p(8.0); } x = p.button(x, y, "New folder", "", false, !s.known, Act::NewDir) - p.p(8.0); if s.here != TOP && !s.picking { x = p.button(x, y, "Rename", "", false, false, Act::Call) - p.p(8.0); }
+    let gone = if s.busy { "One moment" } else { "Delete" }; if s.picking && !away { x = p.button(x, y, gone, "", true, s.chosen() == 0 || s.busy, Act::Bin) - p.p(8.0); }
+    if !s.picking && !(s.list.is_empty() && dirs.is_empty()) { x = p.button(x, y, "Select", "", false, false, Act::Pick) - p.p(8.0); } // In a narrow window the others need the room.
+    let room = x - p.c.width(BODY, "New folder") - p.p(30.0) - r.x - if s.here != TOP { p.c.width(BODY, "Back") + p.p(38.0) } else { 0 }; if !s.picking || room >= 0 { x = p.button(x, y, "New folder", "", false, !s.known, Act::NewDir) - p.p(8.0); } if s.here != TOP && !s.picking { x = p.button(x, y, "Rename", "", false, false, Act::Call) - p.p(8.0); }
     if s.here != TOP { let up = s.dirs.up(s.here); let a = Act::Enter(up); let w = p.c.width(BODY, "Back") + p.p(30.0); p.button(r.x + w, y, "Back", s.dirs.name(up), false, false, a); if s.carry.is_some_and(|c| c.2 == Some(up)) { p.c.ring(R::new(r.x, y, w, p.p(35.0)), 8.0, t.gold, 2.0); } let way: Vec<_> = s.dirs.way(s.here).iter().map(|i| s.dirs.name(*i).to_string()).collect(); let room = x - r.x - w - p.p(16.0); if room > p.p(60.0) { fit_(p, SMALL, R::new(r.x + w + p.p(12.0), y, room, p.p(35.0)), t.mut_, &way.join("  /  ")); } } y += p.p(49.0);
     if s.bad > 0 { let w = if s.bad == 1 { "1 file can't be opened with your key. It may be damaged, or come from another PC.".to_string() } else { format!("{} files can't be opened with your key. They may be damaged, or come from another PC.", s.bad) }; y += p.c.words(SMALL, R::new(r.x, y, r.w, 0), t.acc, 19.0, &w) + p.p(10.0); }
     let cols = ((r.w + gap) / (p.p(210.0) + gap)).max(1); let w = (r.w - gap * (cols - 1)) / cols; let (ph, h) = (w * 9 / 16, w * 9 / 16 + p.p(34.0)); let seen = R::new(0, p.p(60.0), p.c.w, p.c.h - p.p(60.0) - low); let whole = p.c.clip(R::new(0, 0, p.c.w, p.c.h - low));
@@ -142,7 +161,7 @@ fn grid(p: &mut Pen, r: R, need: &mut Need) -> i32 {
             let word = if f.video { time(f.long as f64 / 1000.0) } else if *k > 1 { format!("{k}") } else { String::new() }; let told = p.c.told.take();
             if !word.is_empty() { let (ww, g) = (p.c.width(BADGE, &word), p.p(12.0)); let d = R::new(q.right() - ww - g - p.p(26.0), q.bottom() - p.p(31.0), ww + g + p.p(18.0), p.p(23.0)); p.c.round(d, 11.0, 0x1a1613); p.c.icon(if f.video { PLAY } else { MANY }, d.x + p.p(7.0), d.y + (d.h - g) / 2, g, 0xffffff); p.c.text(BADGE, R::new(d.x + g + p.p(10.0), d.y, ww + p.p(4.0), d.h), 0xffffff, &word); }
             fit_(p, SMALL, R::new(b.x + p.p(2.0), q.bottom(), w - p.p(4.0), p.p(30.0)), if p.hot(&a) { t.ink } else { t.mut_ }, &when); p.c.told = told; if p.hot(&a) { p.c.ring(q, 10.0, t.gold, 2.0); }
-            if s.picking { let on = s.has(*i); let d = R::new(q.x + p.p(9.0), q.y + p.p(9.0), p.p(24.0), p.p(24.0)); if on { p.c.ring(q, 10.0, t.gold, 3.0); } tick(p, d, on); }
+            if s.picking { let on = s.has(*i); let d = R::new(q.x + p.p(9.0), q.y + p.p(9.0), p.p(24.0), p.p(24.0)); if on { p.c.ring(q, 10.0, t.gold, 3.0); } tick(p, d, on); } else if s.has(*i) { p.c.ring(q, 10.0, t.gold, 3.0); }
             p.ring(q, &a);
         }
         let it = p.add(b, a, if s.picking { Role::Switch } else { Role::Button }, format!("{what}, {when}")); if s.picking { it.on = Some(s.has(*i)); }
@@ -150,8 +169,8 @@ fn grid(p: &mut Pen, r: R, need: &mut Need) -> i32 {
     if let Some([x0, y0, x1, y1]) = s.band { let q = R::new(x0.min(x1), y0.min(y1) - v.scroll, (x1 - x0).abs().max(1), (y1 - y0).abs().max(1)); p.c.tint(q, t.gold, 40); p.c.ring(q, 0.0, t.gold, 1.0); }
     p.c.unclip(whole); if low > 0 {
         let b = R::new(r.x, p.c.h - low, r.w, low); p.c.fill(R::new(b.x, b.y, b.w, 1), t.line); let n = s.chosen(); let top = b.y + p.p(15.0);
-        let x = p.button(b.right(), top, "Done", "", false, false, Act::Pick) - p.p(8.0); let x = p.button(x, top, if n == s.list.len() + dirs.len() && n > 0 { "Select none" } else { "Select all" }, "", false, s.list.is_empty() && dirs.is_empty(), Act::Many) - p.p(8.0); let x = p.button(x, top, if s.busy { "One moment" } else { "To the bin" }, "", true, n == 0 || s.busy, Act::Bin) - p.p(8.0); // The row with it is out of sight: then it is here.
-        let x = if let (Some(dead), true) = (folder, away) { p.button(x, top, "Move to folder", "", false, dead, Act::Move) - p.p(12.0) } else { x - p.p(4.0) };
+        let x = p.button(b.right(), top, "Done", "", false, false, Act::Pick) - p.p(8.0); let x = p.button(x, top, if n == s.list.len() + dirs.len() && n > 0 { "Select none" } else { "Select all" }, "", false, s.list.is_empty() && dirs.is_empty(), Act::Many) - p.p(8.0); // The row with these is out of sight: then they are here.
+        let x = if away { p.button(x, top, gone, "", true, n == 0 || s.busy, Act::Bin) - p.p(8.0) } else { x }; let x = if let (Some(dead), true) = (folder, away) { p.button(x, top, "Move to folder", "", false, dead, Act::Move) - p.p(12.0) } else { x - p.p(4.0) };
         let word = if !s.note.is_empty() { s.note.clone() } else if n == 0 { "Click them, or draw a frame over them.".into() } else { format!("{n} selected") }; let w = (x - b.x).max(1); let th = p.c.words_h(BODY, w, 21.0, &word); p.c.words(BODY, R::new(b.x, b.y + (b.h - th) / 2, w, 0), t.ink, 21.0, &word);
     }
     // What is being carried hangs on the mouse.
@@ -166,7 +185,7 @@ fn one(p: &mut Pen, r: R, i: usize, need: &mut Need, pic: &mut Option<R>) -> i32
     let (v, t) = (p.v, p.t); let s = &v.pics; let f = &s.list[i].front; let nh = if s.note.is_empty() { 0 } else { p.c.words_h(BODY, r.w, 21.0, &s.note) + p.p(10.0) }; let bar = nh + if f.video { p.p(83.0) } else { p.p(35.0) };
     // Everything to press stands above it, the way back first, in the same place as in a folder.
     let y = r.y; let back = p.c.width(BODY, "Back") + p.p(30.0); p.button(r.x + back, y, "Back", s.dirs.name(s.here), false, false, Act::All); let left = r.x + back + p.p(14.0);
-    let mut x = r.right(); for (n, a, dead) in [("To the bin", Act::Bin, s.busy), ("Copy out", Act::Out, s.busy), ("Next", Act::Step(false), s.beside(false).is_none()), ("Previous", Act::Step(true), s.beside(true).is_none())] { x = p.button(x, y, n, "", false, dead, a) - p.p(8.0); }
+    let mut x = r.right(); for (n, a, dead) in [("Delete", Act::Bin, s.busy), ("Copy out", Act::Out, s.busy), ("Next", Act::Step(false), s.beside(false).is_none()), ("Previous", Act::Step(true), s.beside(true).is_none())] { x = p.button(x, y, n, "", false, dead, a) - p.p(8.0); }
     let w = x - left - p.p(8.0); if w > p.p(90.0) { let a = format!("{}, {}", day(v, f.at), clock(v, f.at)); fit_(p, BODY, R::new(left, y - p.p(3.0), w, p.p(21.0)), t.ink, &a); fit_(p, SMALL, R::new(left, y + p.p(18.0), w, p.p(20.0)), t.mut_, &f.name); }
     let r = R::new(r.x, y + p.p(49.0), r.w, r.h); let b = R::new(r.x, r.y, r.w, (p.c.h - r.y - bar).max(p.p(180.0))); let (fw, fh) = (f.w.max(1) as i64, f.h.max(1) as i64);
     let (w, h) = if b.w as i64 * fh <= b.h as i64 * fw { (b.w, (b.w as i64 * fh / fw) as i32) } else { ((b.h as i64 * fw / fh) as i32, b.h) }; let q = b.mid(w.max(1), h.max(1));

@@ -50,6 +50,10 @@ impl Folders {
         for i in ids { if self.up(*i) == to { continue; } let was = self.name(*i).to_string(); let n = (1..).map(|n| if n == 1 { was.clone() } else { format!("{was} ({n})") }).find(|n| !self.all.values().any(|f| f.0 == to && f.1.to_lowercase() == n.to_lowercase())).unwrap_or(was); if let Some(f) = self.all.get_mut(i) { *f = (to, n); } }
         for f in files { if to == TOP { self.of.remove(&f); } else { self.of.insert(f, to); } } Ok(())
     }
+    /// Only the folders go: what lies in them, folders too, comes to this one. Of files that are gone as well, should they come back.
+    pub fn melt(&mut self, ids: &HashSet<u32>, to: u32) -> Result<(), String> {
+        let low: HashSet<u32> = self.all.iter().filter(|f| ids.contains(&f.1.0) && !ids.contains(f.0)).map(|f| *f.0).collect(); let f: Vec<_> = self.of.iter().filter(|f| ids.contains(f.1)).map(|f| f.0.clone()).collect(); for i in ids { self.all.remove(i); } self.put(f, &low, to)
+    }
     /// The folders go, with those in them. Files that still are there come to the top.
     pub fn drop(&mut self, ids: &HashSet<u32>) { for i in self.inside(ids.iter().copied()) { self.all.remove(&i); } let all = &self.all; self.of.retain(|_, i| all.contains_key(i)); }
 }
@@ -61,6 +65,8 @@ mod tests {
         let mut f = Folders::default(); let a = f.add(TOP, " Trips ").unwrap(); let b = f.add(a, "Sea = blue, 海").unwrap(); let c = f.add(TOP, "work").unwrap(); assert_eq!((f.name(a), f.up(b), f.way(b)), ("Trips", a, vec![TOP, a, b])); assert!(f.add(TOP, "TRIPS").is_err() && f.add(TOP, " \n").is_err() && f.call(c, "trips").is_err()); f.call(c, "Work").unwrap();
         f.put(["1".to_string(), "2".into()], &HashSet::new(), b).unwrap(); assert_eq!((f.of("1"), f.of("2"), f.of("3")), (b, b, TOP)); let g = f.add(c, "Trips").unwrap(); assert!(f.put([], &HashSet::from([a]), b).is_err() && f.put([], &HashSet::from([a]), a).is_err()); f.put([], &HashSet::from([a]), c).unwrap(); assert_eq!((f.name(a), f.way(b), f.tree()), ("Trips (2)", vec![TOP, c, a, b], vec![(TOP, 0), (c, 1), (g, 2), (a, 2), (b, 3)]));
         assert_eq!(Folders::from(&f.text()).unwrap(), f); f.drop(&HashSet::from([a])); assert_eq!((f.of("1"), f.under(c), f.there(b)), (TOP, vec![g], false));
+        // Only the folder: what was in it lies one higher, and a folder of the same name keeps its own.
+        let mut m = Folders::default(); let a = m.add(TOP, "A").unwrap(); let b = m.add(a, "B").unwrap(); let c = m.add(b, "b").unwrap(); let e = m.add(a, "c").unwrap(); m.put(["1".to_string()], &HashSet::new(), b).unwrap(); m.put(["2".to_string()], &HashSet::new(), c).unwrap(); let mut n = m.clone(); n.melt(&HashSet::from([b]), a).unwrap(); assert_eq!((n.of("1"), n.of("2"), n.up(c), n.name(c), n.there(b)), (a, c, a, "b", false)); m.melt(&HashSet::from([a]), TOP).unwrap(); assert_eq!((m.up(b), m.up(e), m.of("1"), m.there(a)), (TOP, TOP, b, false)); m.melt(&HashSet::from([b, e]), TOP).unwrap(); assert_eq!((m.of("1"), m.of("2"), m.under(TOP)), (TOP, c, vec![c]));
         let mut at = TOP; for n in 0..DEEP { at = f.add(at, &n.to_string()).unwrap(); } assert!(f.add(at, "x").is_err() && f.put([], &HashSet::from([c]), at).is_err());
         // In a circle, or nowhere: they come to the top. Rubbish is refused.
         let f = Folders::from("folders=1\nfolder=1 2 a\nfolder=2 1 b\nfolder=3 9 c\nin=3 x\n").unwrap(); assert!(f.way(1).len() < 4 && f.way(2).len() < 4 && f.up(3) == TOP && f.tree().len() == 4); assert!(Folders::from("x").is_none() && Folders::from("folders=1\nfolder=x").is_none());

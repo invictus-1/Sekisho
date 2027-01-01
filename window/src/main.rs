@@ -80,7 +80,7 @@ impl App {
     fn look(&mut self) { self.v.dark = match self.v.set.look { Look::Dark => true, Look::Light => false, Look::Windows => windows_dark() }; let on = self.v.dark as i32; unsafe { DwmSetWindowAttribute(self.h, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &on as *const i32 as _, 4); } }
     fn keep(&mut self) { store::save("settings.txt", &self.v.set.write()); }
     fn act(&mut self, a: Act) -> Option<u32> {
-        if !matches!(a, Act::Min | Act::Max | Act::Quit) { self.v.say.clear(); }
+        if !matches!(a, Act::Min | Act::Max | Act::Quit) { self.v.say.clear(); } if self.v.menu == Some(Menu::Pics) && a != Act::Away { self.v.menu = None; }
         match a {
             Act::Min => return Some(SC_MINIMIZE), Act::Max => return Some(if self.v.big { SC_RESTORE } else { SC_MAXIMIZE }), Act::Quit => return Some(SC_CLOSE),
             // Pictures always shows the list. Pressed once more there, it goes up to the first one.
@@ -88,6 +88,7 @@ impl App {
             Act::Open(i) => if !self.v.asking && self.v.lock.is_some() { let (_, c, m) = page::WAYS[i]; self.v.asking = true; if self.v.page == Page::Cam && c { self.v.live.armed = true; self.v.live.fault = None; } self.v.say = "Say yes in Windows' question to open it.".into(); open(self.h, format!("open {} {}", match (c, m) { (true, true) => "both", (true, _) => "camera", _ => "microphone" }, self.v.set.times[i])); },
             Act::Menu(m) => { self.v.menu = Some(m); self.v.focus = page::chosen(&self.v, m).or(Some(Act::Menu(m))); }
             Act::Time(i, m) => { self.v.set.times[i] = m; self.picked(Menu::Times(i)); }
+            Act::Away if self.v.menu == Some(Menu::Pics) => { self.v.menu = None; let p = &mut self.v.pics; self.v.focus = p.spot.take().map(|s| s.2); if !p.picking { p.leave(); } }
             Act::Away => if let Some(m) = self.v.menu.take() { self.v.focus = Some(Act::Menu(m)); },
             Act::Camera(n) => { if n != self.v.live.told.name { self.v.set.camera = n; self.v.set.size = Default::default(); self.other(); } self.picked(Menu::Camera); }
             Act::Size(s) => { if s != self.v.live.told.size { self.v.set.size = s; self.other(); } self.picked(Menu::Size); }
@@ -105,7 +106,7 @@ impl App {
             Act::Forget(p) => { self.v.set.known.retain(|k| *k != p); self.keep(); }
             Act::Look(l) => { self.v.set.look = l; self.look(); self.keep(); }
             Act::Locked => { self.v.set.locked ^= true; self.keep(); }
-            Act::Go => self.go(), Act::Bare => { self.v.pics.bare ^= true; if matches!(self.v.pics.stage, Stage::New | Stage::Shut | Stage::Change) { self.v.focus = Some(Act::Field(Field::Word)); } } Act::Cancel if self.v.pics.asks() => { let p = &mut self.v.pics; p.forget(); p.note.clear(); p.form = None; p.to = false; self.v.focus = None; }
+            Act::Go => self.go(), Act::Bare => { self.v.pics.bare ^= true; if matches!(self.v.pics.stage, Stage::New | Stage::Shut | Stage::Change) { self.v.focus = Some(Act::Field(Field::Word)); } } Act::Cancel if self.v.pics.asks() => { let p = &mut self.v.pics; p.forget(); p.note.clear(); p.form = None; (p.to, p.sure) = (false, false); if !p.picking { p.leave(); } self.v.focus = None; }
             Act::Cancel => { self.shelf.fresh = None; self.shelf.turn += 1; let p = &mut self.v.pics; p.forget(); p.busy = false; p.note.clear(); p.stage = if self.shelf.secret.is_some() { Stage::Open } else { Stage::New }; }
             Act::Change => { self.v.pics.note.clear(); self.v.pics.stage = Stage::Change; self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); }
             Act::LockNow => self.shut(), Act::See(_) if self.v.pics.picking || held(VK_CONTROL) || held(VK_SHIFT) => self.v.pics.pick(a, held(VK_SHIFT)),
@@ -113,14 +114,18 @@ impl App {
             Act::Dir(_) if held(VK_CONTROL) || held(VK_SHIFT) => self.v.pics.pick(a, held(VK_SHIFT)),
             Act::Dir(i) | Act::Enter(i) => { let p = &mut self.v.pics; p.leave(); p.note.clear(); p.here = i; p.arrange(vec![]); self.v.scroll = 0; }
             Act::NewDir => { let p = &mut self.v.pics; p.note.clear(); p.forget(); p.form = Some(Form::New); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Name)); }
-            Act::Call => { let p = &mut self.v.pics; p.note.clear(); p.forget(); p.form = Some(Form::Call(p.here)); *p.typed[3] = p.dirs.name(p.here).into(); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Name)); }
+            Act::Call => { let p = &mut self.v.pics; p.note.clear(); p.forget(); let i = p.picked_dirs.iter().next().copied().filter(|_| p.chosen() == 1).unwrap_or(p.here); p.form = Some(Form::Call(i)); *p.typed[3] = p.dirs.name(i).into(); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Name)); }
             Act::Move => { self.v.pics.to = true; self.v.pics.note.clear(); self.v.scroll = 0; } Act::Put(to) => self.put(to),
             Act::Pick => { let p = &mut self.v.pics; p.note.clear(); if p.picking { p.leave(); } else { p.picking = true; } } Act::Many => self.v.pics.every(),
-            Act::See(i) => { if self.v.pics.view.is_none() { self.shelf.back = self.v.scroll; } self.see(i); }
+            Act::See(i) => { if self.v.pics.view.is_none() { self.shelf.back = self.v.scroll; self.v.pics.leave(); } self.see(i); }
             Act::Step(back) => if let Some(i) = self.v.pics.beside(back) { self.see(i); },
             Act::All => { self.shelf.film = None; let p = &mut self.v.pics; (p.film, p.big) = (None, None); p.note.clear(); self.v.focus = p.view.take().map(Act::See); self.v.scroll = self.shelf.back; }
             Act::Out => if let (Some(i), Some(s), Some(d)) = (self.v.pics.view, self.shelf.secret.clone(), cam::folder()) { let o = &self.v.pics.list[i]; let o = Shot { path: o.path.clone(), front: o.front.clone() }; self.v.pics.busy = true; work(self.shelf.turn, move || Done::Out(shelf::out(&o, &s, &d))); },
-            Act::Bin => { let p = &mut self.v.pics; let all: Vec<_> = match p.view { Some(i) => vec![p.list[i].path.clone()], None => p.files() }; let d = if p.view.is_none() { p.picked_dirs.clone() } else { Default::default() }; if !(all.is_empty() && d.is_empty()) && !p.busy { p.busy = true; p.note.clear(); self.shelf.film = None; p.film = None; work(self.shelf.turn, move || Done::Bin(all.len(), shelf::bin(all), d)); } },
+            Act::Bin => { let p = &mut self.v.pics; let all: Vec<_> = match p.view { Some(i) => vec![p.list[i].path.clone()], None => p.files() }; let d = if p.view.is_none() { p.picked_dirs.clone() } else { Default::default() }; if !p.sure && !p.busy && d.iter().any(|i| p.holds.get(i).is_some_and(|n| *n > 0)) { p.sure = true; p.note.clear(); self.v.scroll = 0; self.v.focus = Some(Act::Cancel); } else if !(all.is_empty() && d.is_empty()) && !p.busy { p.sure = false; p.busy = true; p.note.clear(); self.shelf.film = None; p.film = None; work(self.shelf.turn, move || Done::Bin(all.len(), shelf::bin(all), d)); } },
+            Act::Melt => {
+                let p = &self.v.pics; let one = p.picked_dirs.len() == 1; let mut d = p.dirs.clone(); let r = d.melt(&p.picked_dirs, p.here).and_then(|_| self.save(d)); let p = &mut self.v.pics; let w = if p.here == folders::TOP { "the main list" } else { p.dirs.name(p.here) };
+                let w = match r { Ok(()) => if one { format!("The folder is gone. What was in it is in {w} now.") } else { format!("The folders are gone. What was in them is in {w} now.") }, Err(e) => e }; p.leave(); p.note = w; self.v.focus = None;
+            }
             Act::Play => if let Some(f) = &self.shelf.film { let (at, long) = f.time(); if !f.plays() && long > 0.0 && at > long - 0.05 { f.go(0.0); } f.turn(); unsafe { SetTimer(self.h, 2, 200, None); } },
             Act::Strict => { self.v.set.strict = !self.v.set.strict; self.keep(); }
             Act::ForgetUses => { self.v.uses.retain(|u| u.to.is_none()); store::save("used.txt", ""); }
@@ -143,7 +148,14 @@ impl App {
     /// The chosen ones go into this folder.
     fn put(&mut self, to: u32) {
         let p = &self.v.pics; let n = p.chosen(); let mut d = p.dirs.clone(); let f: Vec<_> = p.all().filter(|s| p.picked.contains(&s.path)).map(|s| s.file()).collect(); let r = d.put(f, &p.picked_dirs, to).and_then(|_| self.save(d)); let p = &mut self.v.pics; p.to = false;
-        p.note = match r { Ok(()) => { p.leave(); let w = if to == folders::TOP { "the main list" } else { p.dirs.name(to) }; if n == 1 { format!("It is in {w} now.") } else { format!("{n} are in {w} now.") } } Err(e) => e }; self.again();
+        p.note = match r { Ok(()) => { p.leave(); let w = if to == folders::TOP { "the main list" } else { p.dirs.name(to) }; if n == 1 { format!("It is in {w} now.") } else { format!("{n} are in {w} now.") } } Err(e) => e }; if !p.picking { p.leave(); } self.again();
+    }
+    /// The right button, or the key for it: what can be done with what lies there. What isn't chosen yet is chosen alone, as everywhere in Windows.
+    fn offer(&mut self, l: LPARAM) -> bool {
+        if self.v.menu == Some(Menu::Pics) { self.act(Act::Away); self.paint(); } let p = &self.v.pics; if self.v.page != Page::Pics || p.stage != Stage::Open || p.view.is_some() || p.asks() || p.busy || !p.known || self.v.menu.is_some() || self.shelf.band.is_some() || self.drag.is_some() { return false; }
+        let key = l == -1; let hit = if key { self.items.iter().find(|i| Some(&i.act) == self.v.focus.as_ref()).map(|i| (i.r.x + self.c.px(40.0), i.r.y + i.r.h / 2, i.act.clone())) } else { let mut o = POINT { x: lo(l), y: hi(l) }; unsafe { ScreenToClient(self.h, &mut o); } self.at(o.x, o.y).map(|i| (o.x, o.y, i.act.clone())) };
+        let Some((x, y, a)) = hit else { return false }; let a = match a { Act::Dir(d) | Act::Tick(d) => Act::Dir(d), Act::See(i) => Act::See(i), _ => return false }; let p = &mut self.v.pics; p.note.clear();
+        if !p.took(&a) { let on = p.picking; p.leave(); p.picking = on; p.take(&[a.clone()], true); p.from = Some(a.clone()); } p.spot = Some((x, y, a)); self.v.menu = Some(Menu::Pics); self.v.hover = None; self.v.keys = key; self.v.focus = self.v.pics.offers().into_iter().next().filter(|_| key).map(|o| o.1); self.again(); true
     }
     /// The mouse goes on with the button down. A frame begins once it really moved, so a click stays a click.
     fn draw_band(&mut self, x: i32, y: i32) {
@@ -167,11 +179,11 @@ impl App {
     /// The button is up or taken away. Returns whether there was a frame.
     fn end_band(&mut self) -> bool { self.v.pics.band = None; self.v.pics.carry = None; let on = self.shelf.band.take().is_some_and(|b| b.on); if on { unsafe { KillTimer(self.h, 3); } self.again(); } on }
     /// Everything that was open is forgotten.
-    fn shut(&mut self) { if self.shelf.secret.is_none() && self.shelf.fresh.is_none() { return; } self.end_band(); self.shelf.film = None; self.shelf.secret = None; self.shelf.fresh = None; self.shelf.enter = false; self.shelf.turn += 1; self.v.pics.shut(); if self.shelf.file.is_none() && self.v.pics.stage == Stage::Shut { self.v.pics.stage = Stage::New; } if self.v.page == Page::Pics { self.c.pixels().fill(0); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); self.again(); }
+    fn shut(&mut self) { if self.shelf.secret.is_none() && self.shelf.fresh.is_none() { return; } self.end_band(); if self.v.menu == Some(Menu::Pics) { self.v.menu = None; } self.shelf.film = None; self.shelf.secret = None; self.shelf.fresh = None; self.shelf.enter = false; self.shelf.turn += 1; self.v.pics.shut(); if self.shelf.file.is_none() && self.v.pics.stage == Stage::Shut { self.v.pics.stage = Stage::New; } if self.v.page == Page::Pics { self.c.pixels().fill(0); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); self.again(); }
     fn go(&mut self) {
         if let (Some(f), Stage::Open) = (self.v.pics.form, &self.v.pics.stage) {
             let p = &mut self.v.pics; let mut d = p.dirs.clone(); let r = match f { Form::New => d.add(p.here, &p.typed[3]).map(Some), Form::Call(i) => d.call(i, &p.typed[3]).map(|_| None) };
-            match r.and_then(|i| self.save(d).map(|_| i)) { Ok(i) => { let p = &mut self.v.pics; p.note.clear(); p.forget(); p.form = None; if p.chosen() == 0 { p.leave(); } self.v.focus = i.map(Act::Dir); } Err(e) => self.v.pics.note = e } return;
+            match r.and_then(|i| self.save(d).map(|_| i)) { Ok(i) => { let p = &mut self.v.pics; p.note.clear(); p.forget(); p.form = None; if p.chosen() == 0 || !p.picking { p.leave(); } self.v.focus = i.map(Act::Dir); } Err(e) => self.v.pics.note = e } return;
         }
         if self.v.pics.busy { self.shelf.enter = self.v.pics.stage == Stage::Shut; return; } self.v.pics.note.clear();
         // While one is being tried the next one can be typed: nothing of it gets lost.
@@ -213,7 +225,7 @@ impl App {
             Done::Bin(n, gone, d) => {
                 let gone: std::collections::HashSet<_> = gone.into_iter().collect(); let v = &mut self.v.pics; v.list.retain(|s| !gone.contains(&s.path)); v.rest.retain(|s| !gone.contains(&s.path)); v.picked.retain(|f| !gone.contains(f)); let full = gone.len() == n;
                 // A folder goes only when everything in it went.
-                let mut no = None; if full && !d.is_empty() { v.picked_dirs.clear(); let mut f = v.dirs.clone(); f.drop(&d); no = self.save(f).err(); } else { v.arrange(vec![]); } let v = &mut self.v.pics; if v.chosen() == 0 { v.leave(); } let left = v.list.len();
+                let mut no = None; if full && !d.is_empty() { v.picked_dirs.clear(); let mut f = v.dirs.clone(); f.drop(&d); no = self.save(f).err(); } else { v.arrange(vec![]); } let v = &mut self.v.pics; if v.chosen() == 0 || !v.picking { v.leave(); } let left = v.list.len();
                 if let Some(i) = v.view { if left == 0 { self.act(Act::All); } else { self.see(i.min(left - 1)); } }
                 self.v.pics.note = no.unwrap_or_else(|| match (n, gone.len()) { (0, _) => "Gone. There was nothing in it.".into(), (1, 1) => "It is in Windows' Recycle Bin, still locked.".into(), (1, _) => "It couldn't be put into the bin.".into(), (n, g) if n == g => format!("{g} are in Windows' Recycle Bin, still locked."), (n, g) => format!("{g} are in the bin, {} couldn't be put there.", n - g) });
             }
@@ -386,6 +398,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_CAPTURECHANGED => { with(|a| { a.drag = None; a.end_band(); }); return 0; }
         WM_LBUTTONUP => { if let Some(done) = with(|a| a.released(lo(l), hi(l))).flatten() { ReleaseCapture(); if done { return 0; } }
             if with(|a| { let (x, y, n) = (lo(l), hi(l), a.c.px(8.0)); let twice = a.shelf.entered.take().is_some_and(|e| e.0.elapsed().as_millis() < GetDoubleClickTime() as u128 && (e.1 - x).abs() < n && (e.2 - y).abs() < n); if !twice && a.at(x, y).is_some_and(|i| matches!(i.act, Act::Dir(_) | Act::Enter(_))) { a.shelf.entered = Some((Instant::now(), x, y)); } twice }).unwrap_or(false) { return 0; } if with(|a| a.drag.take().is_some()).unwrap_or(false) { ReleaseCapture(); return 0; } let c = with(|a| { a.v.keys = false; let x = a.at(lo(l), hi(l)).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
+        WM_CONTEXTMENU => if with(|a| a.offer(l)).unwrap_or(false) { return 0; },
         // The mouse's own button for going back.
         WM_XBUTTONUP if w >> 16 & 1 != 0 => { if with(|a| a.v.page == Page::Pics && a.v.menu.is_none() && a.v.pics.stage == Stage::Open && (a.v.pics.view.is_some() || a.v.pics.asks() || a.v.pics.here != folders::TOP)).unwrap_or(false) { SendMessageW(h, WM_KEYDOWN, VK_ESCAPE as usize, 0); } return 1; }
         WM_MOUSEWHEEL => { with(|a| { if a.v.menu.is_none() { let d = (w >> 16) as i16 as i32 * a.c.px(100.0) / 120; a.roll(-d); } }); return 0; }
@@ -396,7 +409,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             VK_RETURN | VK_SPACE => if let Some(x) = a.v.focus.clone() { if a.items.iter().any(|i| i.act == x && !i.dead) { a.v.keys = true; return a.act(x); } },
             VK_LEFT | VK_RIGHT if matches!(a.v.focus, Some(Act::Hand(_))) => if let Some(Act::Hand(k)) = a.v.focus { if let Some(o) = a.knob(k) { a.v.keys = true; a.hand(k, Some(o.next(w as u16 == VK_RIGHT))); } },
             VK_LEFT | VK_RIGHT if a.v.page == Page::Pics && a.v.pics.view.is_some() => { let on = w as u16 == VK_RIGHT; if let (Some(Act::Seek), Some(f)) = (&a.v.focus, &a.shelf.film) { a.v.keys = true; f.go(f.time().0 + if on { 5.0 } else { -5.0 }); a.film(); } else { a.act(Act::Step(!on)); } }
-            0x41 if GetKeyState(VK_CONTROL as i32) < 0 && a.v.page == Page::Pics && a.v.pics.stage == Stage::Open && a.v.pics.view.is_none() && !a.v.pics.asks() => { a.v.pics.picked.clear(); a.v.pics.picked_dirs.clear(); a.act(Act::Many); }
+            0x41 if GetKeyState(VK_CONTROL as i32) < 0 && a.v.page == Page::Pics && a.v.pics.stage == Stage::Open && a.v.pics.view.is_none() && a.v.menu.is_none() && !a.v.pics.asks() => { a.v.pics.picked.clear(); a.v.pics.picked_dirs.clear(); a.act(Act::Many); }
             VK_DELETE if a.v.page == Page::Pics && a.v.pics.stage == Stage::Open && !a.v.pics.asks() => { a.act(Act::Bin); }
             VK_ESCAPE if a.v.menu.is_none() && a.v.page == Page::Pics => { if a.v.pics.view.is_some() { a.act(Act::All); } else if a.v.pics.asks() { a.act(Act::Cancel); } else if a.v.pics.picking { if !a.end_band() { a.act(Act::Pick); } } else if a.v.pics.stage == Stage::Open && a.v.pics.here != folders::TOP { let up = a.v.pics.dirs.up(a.v.pics.here); a.act(Act::Enter(up)); } else if matches!(a.v.pics.stage, Stage::Change | Stage::Show(_)) && !a.v.pics.busy { a.act(Act::Cancel); } }
             VK_ESCAPE => { a.act(Act::Away); } k => { let d = match k { VK_DOWN => a.c.px(60.0), VK_UP => -a.c.px(60.0), VK_NEXT => page, VK_PRIOR => -page, VK_HOME => -1 << 24, VK_END => 1 << 24, _ => 0 }; if d != 0 && a.v.menu.is_none() { a.roll(d); } }
