@@ -158,7 +158,7 @@ impl App {
     }
     /// The button is up. Whether that was all, or it is a click on what lies there; nothing if it didn't begin on the pictures.
     fn released(&mut self, x: i32, y: i32) -> Option<bool> {
-        let (on, was, tile) = self.shelf.band.as_ref().map(|b| (b.on, b.was, b.tile.clone()))?; let to = self.v.pics.carry.and_then(|c| c.2); self.end_band(); if let Some(to) = to { self.put(to); return Some(true); } let here = self.at(x, y).map(|i| i.act.clone());
+        let (on, was, tile) = self.shelf.band.as_ref().map(|b| (b.on, b.was, b.tile.clone()))?; let carry = self.v.pics.carry.is_some(); let to = self.v.pics.carry.and_then(|c| c.2); let here = self.at(x, y).filter(|i| !i.dead).map(|i| i.act.clone()); self.end_band(); if let Some(to) = to { self.put(to); return Some(true); } if carry && here == Some(Act::Move) { self.act(Act::Move); return Some(true); } let here = self.at(x, y).map(|i| i.act.clone());
         // A hand that shakes while it clicks draws no frame.
         if on && !was && here.is_some() && here == tile { self.v.pics.leave(); return Some(false); }
         // A frame around nothing, or a click beside everything: nothing is chosen any more.
