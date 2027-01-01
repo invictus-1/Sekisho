@@ -155,7 +155,12 @@ fn corners(c: &mut Canvas, q: R, out: u32) { let rad = c.px(10.0).min(q.w / 2).m
 const FOLDER: &str = "M3.5 6h6l2 2.5h9v10.5h-17z"; const TICK: &str = "M5 12.5l4.5 4.5L19 7.5"; const PLAY: &str = "M7 4.5l12 7.5-12 7.5z"; const MANY: &str = "M8 8h12v12H8zM4 16V4h12";
 /// One of them as large as it fits. Where a video stands, the player lays its own window over it.
 fn one(p: &mut Pen, r: R, i: usize, need: &mut Need, pic: &mut Option<R>) -> i32 {
-    let (v, t) = (p.v, p.t); let s = &v.pics; let f = &s.list[i].front; let nh = if s.note.is_empty() { 0 } else { p.c.words_h(BODY, r.w, 21.0, &s.note) + p.p(10.0) }; let bar = nh + if f.video { p.p(118.0) } else { p.p(70.0) }; let b = R::new(r.x, r.y, r.w, (p.c.h - r.y - bar).max(p.p(180.0))); let (fw, fh) = (f.w.max(1) as i64, f.h.max(1) as i64);
+    let (v, t) = (p.v, p.t); let s = &v.pics; let f = &s.list[i].front; let nh = if s.note.is_empty() { 0 } else { p.c.words_h(BODY, r.w, 21.0, &s.note) + p.p(10.0) }; let bar = nh + if f.video { p.p(83.0) } else { p.p(35.0) };
+    // Everything to press stands above it, the way back first, in the same place as in a folder.
+    let y = r.y; let back = p.c.width(BODY, "Back") + p.p(30.0); p.button(r.x + back, y, "Back", s.dirs.name(s.here), false, false, Act::All); let left = r.x + back + p.p(14.0);
+    let mut x = r.right(); for (n, a, dead) in [("To the bin", Act::Bin, s.busy), ("Copy out", Act::Out, s.busy), ("Next", Act::Step(false), s.beside(false).is_none()), ("Previous", Act::Step(true), s.beside(true).is_none())] { x = p.button(x, y, n, "", false, dead, a) - p.p(8.0); }
+    let w = x - left - p.p(8.0); if w > p.p(90.0) { let a = format!("{}, {}", day(v, f.at), clock(v, f.at)); fit_(p, BODY, R::new(left, y - p.p(3.0), w, p.p(21.0)), t.ink, &a); fit_(p, SMALL, R::new(left, y + p.p(18.0), w, p.p(20.0)), t.mut_, &f.name); }
+    let r = R::new(r.x, y + p.p(49.0), r.w, r.h); let b = R::new(r.x, r.y, r.w, (p.c.h - r.y - bar).max(p.p(180.0))); let (fw, fh) = (f.w.max(1) as i64, f.h.max(1) as i64);
     let (w, h) = if b.w as i64 * fh <= b.h as i64 * fw { (b.w, (b.w as i64 * fh / fw) as i32) } else { ((b.h as i64 * fw / fh) as i32, b.h) }; let q = b.mid(w.max(1), h.max(1));
     match &s.big { Some((n, a, c, o)) if (*n, *a, *c) == (i, q.w, q.h) => p.c.picture(q.x + (q.w - o.w) / 2, q.y + (q.h - o.h) / 2, o.w, o.h, &o.px), _ => { p.c.fill(q, t.card); need.push((i, q.w, None)); need.push((i, q.h, None)); } }
     if let Some(o) = &mut p.c.told { o.push((q, if f.video { "Video" } else { "Photo" }.into())); } *pic = Some(q); let mut y = b.bottom() + p.p(14.0); if nh > 0 { p.c.words(BODY, R::new(r.x, y, r.w, 0), t.ink, 21.0, &s.note); y += nh; }
@@ -165,6 +170,5 @@ fn one(p: &mut Pen, r: R, i: usize, need: &mut Need, pic: &mut Option<R>) -> i32
         let d = p.p(6.0); let k = R::new(r.x + w + p.p(16.0), y + p.p(3.0), r.w - w - ww - p.p(32.0), p.p(29.0)); let g = p.p(8.0); let (x0, wide) = (k.x + d + g, k.w - 2 * d - 2 * g); let part = if long > 0.0 { (at / long).clamp(0.0, 1.0) as f32 } else { 0.0 }; let x = x0 + (wide as f32 * part) as i32; let m = k.y + k.h / 2; let th = p.p(4.0);
         p.c.round(R::new(k.x + d, m - th / 2, k.w - 2 * d, th), 2.0, t.line); p.c.round(R::new(k.x + d, m - th / 2, x - k.x - d, th), 2.0, t.gold); p.c.round(R::new(x - g, m - g, 2 * g, 2 * g), 8.0, t.ink); p.ring(k, &Act::Seek); let it = p.add(k, Act::Seek, Role::Slider, "Where it is"); it.value = Some((words, part)); it.dead = !ready; y += p.p(48.0);
     }
-    let mut x = r.right(); for (n, a, dead) in [("To the bin", Act::Bin, false), ("Copy out", Act::Out, s.busy), ("Next", Act::Step(false), s.beside(false).is_none()), ("Previous", Act::Step(true), s.beside(true).is_none()), ("All", Act::All, false)] { x = p.button(x, y, n, "", false, dead, a) - p.p(8.0); }
-    let w = x - r.x - p.p(8.0); if w > p.p(90.0) { let a = format!("{}, {}", day(v, f.at), clock(v, f.at)); fit_(p, BODY, R::new(r.x, y - p.p(3.0), w, p.p(21.0)), t.ink, &a); fit_(p, SMALL, R::new(r.x, y + p.p(18.0), w, p.p(20.0)), t.mut_, &f.name); } y + p.p(35.0)
+    y
 }
