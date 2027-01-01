@@ -107,7 +107,10 @@ fn install(step: impl Fn(usize), desktop: bool) -> u32 {
         Err(_) => if setup::uninstall().is_ok() && record::all().is_empty() { GONE } else { BACK } };
     // Nothing half of a first try stays.
     if gate == GONE && first { setup::vacate(&exe); unlist(); let _ = fs::remove_dir(&dir); return GONE; }
-    step(2); let l = links(); let listed = list(&exe, gate == DONE) && l[0].as_ref().is_some_and(|l| link(l, &exe)); if let Some(l) = &l[1] { if desktop { link(l, &exe); } else { let _ = fs::remove_file(l); } } if gate != DONE { return gate; } if !listed { return LISTED; } step(3); DONE
+    step(2); let l = links(); let listed = list(&exe, gate == DONE) && l[0].as_ref().is_some_and(|l| link(l, &exe)); if let Some(l) = &l[1] { if desktop { link(l, &exe); } else { let _ = fs::remove_file(l); } }
+    // Without that Windows goes on showing the picture that the older version had.
+    unsafe { windows_sys::Win32::UI::Shell::SHChangeNotify(windows_sys::Win32::UI::Shell::SHCNE_ASSOCCHANGED as i32, windows_sys::Win32::UI::Shell::SHCNF_IDLIST, std::ptr::null(), std::ptr::null()); }
+    if gate != DONE { return gate; } if !listed { return LISTED; } step(3); DONE
 }
 fn remove(step: impl Fn(usize)) -> u32 {
     let (Some(dir), Some(exe)) = (setup::folder(), place()) else { return FOLDER }; if !setup::safe(&dir) { return FOLDER; } if !close_open() { return OPEN; } step(1);
