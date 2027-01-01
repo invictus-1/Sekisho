@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! The page with the locked pictures, drawn from what is known. Like the other pages it asks nobody anything.
-use super::*; use crate::shelf::{Pic, Shot}; use std::{collections::HashMap, rc::Rc}; use zeroize::Zeroizing;
+use super::*; use crate::shelf::{Pic, Shot}; use std::{collections::{HashMap, HashSet}, path::PathBuf, rc::Rc}; use zeroize::Zeroizing;
 
 /// How it stands with the key.
 #[derive(Clone, Default, PartialEq)]
@@ -12,16 +12,30 @@ pub enum Field { Word, Again, Back }
 pub struct Pics {
     pub stage: Stage, /** What is being typed, of each field. */ pub typed: [Zeroizing<String>; 3], /** What is typed can be read. */ pub bare: bool, /** Caps Lock is on. */ pub caps: bool, /** It works on it. */ pub busy: bool, /** What went wrong, or what was done. */ pub note: String,
     /** So many locked files there are. */ pub count: usize, pub list: Vec<Shot>, /** So many it can't open. */ pub bad: usize, /** The one that is shown large. */ pub view: Option<usize>, pub big: Option<(usize, i32, i32, Rc<Pic>)>, pub small: HashMap<usize, (i32, Rc<Pic>)>,
+    /** Many are being chosen, and these are. */ pub picking: bool, pub picked: HashSet<PathBuf>, /** The one clicked last: with Shift everything from there on. */ pub from: Option<usize>, /** The frame drawn with the mouse, from corner to corner, as on the whole page. */ pub band: Option<[i32; 4]>,
     /** Of the video: whether it plays, where it is, how long it is, and whether there is a picture of it. */ pub film: Option<(bool, f64, f64, bool)>,
 }
 impl Pics {
     /// Nothing that was open stays in memory.
-    pub fn shut(&mut self) { self.stage = if matches!(self.stage, Stage::New | Stage::Broken(_)) { self.stage.clone() } else { Stage::Shut }; self.forget(); self.list.clear(); self.small.clear(); self.big = None; self.view = None; self.film = None; self.bad = 0; self.busy = false; self.note.clear(); }
+    pub fn shut(&mut self) { self.leave(); self.stage = if matches!(self.stage, Stage::New | Stage::Broken(_)) { self.stage.clone() } else { Stage::Shut }; self.forget(); self.list.clear(); self.small.clear(); self.big = None; self.view = None; self.film = None; self.bad = 0; self.busy = false; self.note.clear(); }
     pub fn forget(&mut self) { self.typed = Default::default(); self.bare = false; }
+    /// Nothing is chosen any more.
+    pub fn leave(&mut self) { self.picking = false; self.picked.clear(); self.from = None; self.band = None; }
+    /// One is clicked while many are being chosen. Of a burst all of them.
+    pub fn pick(&mut self, i: usize, on_to: bool) {
+        self.picking = true; self.note.clear(); let t = self.tiles(); let Some(n) = t.iter().position(|t| t.0 == i) else { return };
+        if let Some(m) = self.from.filter(|_| on_to).and_then(|f| t.iter().position(|t| t.0 == f)) { for t in &t[n.min(m)..=n.max(m)] { self.take(*t, true); } } else { let on = !self.has(i); self.take(t[n], on); } self.from = Some(i);
+    }
+    pub fn has(&self, i: usize) -> bool { self.picked.contains(&self.list[i].path) }
+    pub fn take(&mut self, (i, k): (usize, usize), on: bool) { for s in &self.list[i..i + k] { if on { self.picked.insert(s.path.clone()); } else { self.picked.remove(&s.path); } } }
+    /// All, or none when all are chosen already.
+    pub fn every(&mut self) { self.picking = true; self.note.clear(); if self.picked.len() == self.list.len() { self.picked.clear(); } else { self.picked = self.list.iter().map(|s| s.path.clone()).collect(); } }
+    /// So high is the bar at the bottom while many are being chosen.
+    pub fn bar(&self, c: &Canvas) -> i32 { if self.picking && self.view.is_none() && self.stage == Stage::Open { c.px(64.0) } else { 0 } }
     /// The next one to look at.
     pub fn beside(&self, back: bool) -> Option<usize> { let i = self.view?; if back { i.checked_sub(1) } else { Some(i + 1).filter(|n| *n < self.list.len()) } }
     /// Those that have a place of their own on the page: of a burst only its first one, and how many it has.
-    fn tiles(&self) -> Vec<(usize, usize)> { let mut v: Vec<(usize, usize)> = vec![]; for (i, s) in self.list.iter().enumerate() { match v.last_mut() { Some(l) if !s.front.group.is_empty() && self.list[l.0].front.group == s.front.group => { l.1 += 1; } _ => v.push((i, 1)) } } v }
+    pub fn tiles(&self) -> Vec<(usize, usize)> { let mut v: Vec<(usize, usize)> = vec![]; for (i, s) in self.list.iter().enumerate() { match v.last_mut() { Some(l) if !s.front.group.is_empty() && self.list[l.0].front.group == s.front.group => { l.1 += 1; } _ => v.push((i, 1)) } } v }
 }
 pub fn many(n: usize) -> String { match n { 1 => "1 picture or video".into(), n => format!("{n} pictures and videos") } }
 fn time(s: f64) -> String { let s = s.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) } }
@@ -69,10 +83,10 @@ pub fn draw(p: &mut Pen, r: R, need: &mut Need, pic: &mut Option<R>) -> i32 {
 }
 fn grid(p: &mut Pen, r: R, need: &mut Need) -> i32 {
     let (v, t) = (p.v, p.t); let s = &v.pics; let tiles = s.tiles(); let gap = p.p(14.0); let top = r.y;
-    let about = if !s.note.is_empty() { s.note.clone() } else if s.busy { "Opening".into() } else if s.list.is_empty() { "Nothing yet. What you take is locked and lands here.".into() } else { format!("{}. They lock again when you are away for 5 minutes.", many(s.list.len())) };
-    let end = p.button(r.right(), top, "Lock now", "", true, false, Act::LockNow); let end = p.button(end - p.p(10.0), top, "Change password", "", false, false, Act::Change); let mut y = head(p, R::new(r.x, r.y, end - r.x - p.p(12.0), 0), "Pictures", &about);
+    let low = s.bar(p.c); let about = if !s.note.is_empty() && !s.picking { s.note.clone() } else if s.busy { "Opening".into() } else if s.list.is_empty() { "Nothing yet. What you take is locked and lands here.".into() } else { format!("{}. They lock again when you are away for 5 minutes.", many(s.list.len())) };
+    let end = p.button(r.right(), top, "Lock now", "", true, false, Act::LockNow); let end = p.button(end - p.p(10.0), top, "Change password", "", false, false, Act::Change); let end = if s.picking || s.list.is_empty() { end } else { p.button(end - p.p(10.0), top, "Select", "", false, false, Act::Pick) }; let mut y = head(p, R::new(r.x, r.y, end - r.x - p.p(12.0), 0), "Pictures", &about);
     if s.bad > 0 { let w = if s.bad == 1 { "1 file can't be opened with your key. It may be damaged, or come from another PC.".to_string() } else { format!("{} files can't be opened with your key. They may be damaged, or come from another PC.", s.bad) }; y += p.c.words(SMALL, R::new(r.x, y, r.w, 0), t.acc, 19.0, &w) + p.p(10.0); }
-    let cols = ((r.w + gap) / (p.p(210.0) + gap)).max(1); let w = (r.w - gap * (cols - 1)) / cols; let (ph, h) = (w * 9 / 16, w * 9 / 16 + p.p(34.0)); let seen = R::new(0, p.p(60.0), p.c.w, p.c.h - p.p(60.0));
+    let cols = ((r.w + gap) / (p.p(210.0) + gap)).max(1); let w = (r.w - gap * (cols - 1)) / cols; let (ph, h) = (w * 9 / 16, w * 9 / 16 + p.p(34.0)); let seen = R::new(0, p.p(60.0), p.c.w, p.c.h - p.p(60.0) - low); let whole = p.c.clip(R::new(0, 0, p.c.w, p.c.h - low));
     for (n, (i, k)) in tiles.iter().enumerate() {
         let b = R::new(r.x + (n as i32 % cols) * (w + gap), y + (n as i32 / cols) * (h + gap), w, h); let (f, a) = (&s.list[*i].front, Act::See(*i)); let when = format!("{}, {}", day(v, f.at), clock(v, f.at)); let what = if *k > 1 { format!("Burst of {k}") } else if f.video { "Video".into() } else { "Photo".into() };
         if b.and(seen).h > 0 {
@@ -80,14 +94,22 @@ fn grid(p: &mut Pen, r: R, need: &mut Need) -> i32 {
             match s.small.get(i).filter(|o| o.0 == w) { Some((_, o)) => { p.c.picture(q.x + (w - o.w) / 2, q.y + (ph - o.h) / 2, o.w, o.h, &o.px); corners(p.c, q, t.bg); } None => need.push((*i, w, Some(ph))) }
             let word = if f.video { time(f.long as f64 / 1000.0) } else if *k > 1 { format!("{k}") } else { String::new() }; let told = p.c.told.take();
             if !word.is_empty() { let (ww, g) = (p.c.width(BADGE, &word), p.p(12.0)); let d = R::new(q.right() - ww - g - p.p(26.0), q.bottom() - p.p(31.0), ww + g + p.p(18.0), p.p(23.0)); p.c.round(d, 11.0, 0x1a1613); p.c.icon(if f.video { PLAY } else { MANY }, d.x + p.p(7.0), d.y + (d.h - g) / 2, g, 0xffffff); p.c.text(BADGE, R::new(d.x + g + p.p(10.0), d.y, ww + p.p(4.0), d.h), 0xffffff, &word); }
-            fit_(p, SMALL, R::new(b.x + p.p(2.0), q.bottom(), w - p.p(4.0), p.p(30.0)), if p.hot(&a) { t.ink } else { t.mut_ }, &when); p.c.told = told; if p.hot(&a) { p.c.ring(q, 10.0, t.gold, 2.0); } p.ring(q, &a);
+            fit_(p, SMALL, R::new(b.x + p.p(2.0), q.bottom(), w - p.p(4.0), p.p(30.0)), if p.hot(&a) { t.ink } else { t.mut_ }, &when); p.c.told = told; if p.hot(&a) { p.c.ring(q, 10.0, t.gold, 2.0); }
+            if s.picking { let on = s.has(*i); let d = R::new(q.x + p.p(9.0), q.y + p.p(9.0), p.p(24.0), p.p(24.0)); if on { p.c.ring(q, 10.0, t.gold, 3.0); } p.c.round(d, 12.0, if on { t.gold } else { 0x1a1613 }); if on { p.c.icon(TICK, d.x + p.p(4.0), d.y + p.p(4.0), p.p(16.0), 0x1a1613); } else { p.c.ring(d, 12.0, 0xffffff, 1.5); } }
+            p.ring(q, &a);
         }
-        p.add(b, a, Role::Button, format!("{what}, {when}"));
+        let it = p.add(b, a, if s.picking { Role::Switch } else { Role::Button }, format!("{what}, {when}")); if s.picking { it.on = Some(s.has(*i)); }
     }
-    y + (tiles.len() as i32 + cols - 1) / cols * (h + gap)
+    if let Some([x0, y0, x1, y1]) = s.band { let q = R::new(x0.min(x1), y0.min(y1) - v.scroll, (x1 - x0).abs().max(1), (y1 - y0).abs().max(1)); p.c.tint(q, t.gold, 40); p.c.ring(q, 0.0, t.gold, 1.0); }
+    p.c.unclip(whole); if low > 0 {
+        let b = R::new(r.x, p.c.h - low, r.w, low); p.c.fill(R::new(b.x, b.y, b.w, 1), t.line); let n = s.picked.len(); let top = b.y + p.p(15.0);
+        let x = p.button(b.right(), top, "Done", "", false, false, Act::Pick) - p.p(8.0); let x = p.button(x, top, if n == s.list.len() && n > 0 { "Select none" } else { "Select all" }, "", false, s.list.is_empty(), Act::Many) - p.p(8.0); let x = p.button(x, top, if s.busy { "One moment" } else { "To the bin" }, "", true, n == 0 || s.busy, Act::Bin) - p.p(12.0);
+        let word = if !s.note.is_empty() { s.note.clone() } else if n == 0 { "Click them, or draw a frame over them.".into() } else { format!("{n} selected") }; let w = (x - b.x).max(1); let th = p.c.words_h(BODY, w, 21.0, &word); p.c.words(BODY, R::new(b.x, b.y + (b.h - th) / 2, w, 0), t.ink, 21.0, &word);
+    }
+    y + (tiles.len() as i32 + cols - 1) / cols * (h + gap) + low
 }
 fn corners(c: &mut Canvas, q: R, out: u32) { let rad = c.px(10.0).min(q.w / 2).min(q.h / 2); for y in 0..rad { for x in 0..rad { let d = (((rad - x) as f32 - 0.5).powi(2) + ((rad - y) as f32 - 0.5).powi(2)).sqrt() - rad as f32 + 0.5; if d > 0.0 { let a = (d.min(1.0) * 255.0) as u32; for (px, py) in [(q.x + x, q.y + y), (q.right() - 1 - x, q.y + y), (q.x + x, q.bottom() - 1 - y), (q.right() - 1 - x, q.bottom() - 1 - y)] { c.tint(R::new(px, py, 1, 1), out, a); } } } } }
-const PLAY: &str = "M7 4.5l12 7.5-12 7.5z"; const MANY: &str = "M8 8h12v12H8zM4 16V4h12";
+const TICK: &str = "M5 12.5l4.5 4.5L19 7.5"; const PLAY: &str = "M7 4.5l12 7.5-12 7.5z"; const MANY: &str = "M8 8h12v12H8zM4 16V4h12";
 /// One of them as large as it fits. Where a video stands, the player lays its own window over it.
 fn one(p: &mut Pen, r: R, i: usize, need: &mut Need, pic: &mut Option<R>) -> i32 {
     let (v, t) = (p.v, p.t); let s = &v.pics; let f = &s.list[i].front; let nh = if s.note.is_empty() { 0 } else { p.c.words_h(BODY, r.w, 21.0, &s.note) + p.p(10.0) }; let bar = nh + if f.video { p.p(118.0) } else { p.p(70.0) }; let b = R::new(r.x, r.y, r.w, (p.c.h - r.y - bar).max(p.p(180.0))); let (fw, fh) = (f.w.max(1) as i64, f.h.max(1) as i64);

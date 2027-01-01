@@ -14,7 +14,7 @@ const WM_LOCK: u32 = WM_APP + 1; const WM_WHO: u32 = WM_APP + 2; const WM_TRAY: 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static SAID: Mutex<Option<String>> = Mutex::new(None); static ASKED: Mutex<String> = Mutex::new(String::new()); static SOON: AtomicBool = AtomicBool::new(false); /** A picture waits already: a slow screen gets fewer, and never a queue of old ones. */ static FRAME: AtomicBool = AtomicBool::new(false);
 /// What a thread worked out about the locked pictures, and for which opening: what comes after it was locked again counts no more.
-enum Done { Fresh(seal::Res<(KeyFile, Arc<Secret>, Zeroizing<String>)>), In(seal::Res<Option<(KeyFile, Arc<Secret>, bool)>>), List(Vec<Shot>, usize), Out(Result<std::path::PathBuf, String>), Bin(std::path::PathBuf, bool) }
+enum Done { Fresh(seal::Res<(KeyFile, Arc<Secret>, Zeroizing<String>)>), In(seal::Res<Option<(KeyFile, Arc<Secret>, bool)>>), List(Vec<Shot>, usize), Out(Result<std::path::PathBuf, String>), /** So many should go, and these went. */ Bin(usize, Vec<std::path::PathBuf>) }
 static DONE: Mutex<Vec<(u32, Done)>> = Mutex::new(vec![]);
 fn work(turn: u32, f: impl FnOnce() -> Done + Send + 'static) { std::thread::spawn(move || { let d = f(); lock(&DONE).push((turn, d)); post(WM_PICS); }); }
 /// So long without anybody, and the pictures lock again.
@@ -25,7 +25,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_el
 
 struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** The minute last drawn. */ minute: u64, cam: Option<Cam>, /** It was told to let go. */ ending: bool, /** Where the live picture stands. */ pic: Option<R>, /** When the timer takes the picture, and how long the screen flashes. */ due: Option<Instant>, flash: Option<Instant>, /** The slider the mouse holds. */ drag: Option<(Act, R)>, shelf: Shelf }
 /// The locked pictures, as far as the page doesn't show it.
-struct Shelf { keep: Option<Keep>, file: Option<KeyFile>, /** New ones may be locked with it: nobody changed it, as far as is known. */ sure: bool, /** Only while it is open. */ secret: Option<Arc<Secret>>, /** Made, and not written down yet. */ fresh: Option<(KeyFile, Arc<Secret>)>, film: Option<Player>, turn: u32, /** When somebody last did something here. */ last: Instant, /** How far down the page was before one was shown large. */ back: i32, /** The first half of a sign that comes in two. */ half: u16, /** Enter came while the word before it was still being tried. */ enter: bool }
+struct Shelf { keep: Option<Keep>, file: Option<KeyFile>, /** New ones may be locked with it: nobody changed it, as far as is known. */ sure: bool, /** Only while it is open. */ secret: Option<Arc<Secret>>, /** Made, and not written down yet. */ fresh: Option<(KeyFile, Arc<Secret>)>, film: Option<Player>, turn: u32, /** When somebody last did something here. */ last: Instant, /** How far down the page was before one was shown large. */ back: i32, /** The first half of a sign that comes in two. */ half: u16, /** Enter came while the word before it was still being tried. */ enter: bool, /** The button went down on the pictures: where on the whole page, whether a frame is drawn by now, and what was chosen before. */ band: Option<Band> }
+struct Band { x: i32, y: i32, on: bool, before: std::collections::HashSet<std::path::PathBuf> }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
 
@@ -66,7 +67,7 @@ impl App {
         if !matches!(a, Act::Min | Act::Max | Act::Quit) { self.v.say.clear(); }
         match a {
             Act::Min => return Some(SC_MINIMIZE), Act::Max => return Some(if self.v.big { SC_RESTORE } else { SC_MAXIMIZE }), Act::Quit => return Some(SC_CLOSE),
-            Act::Page(p) => { self.v.page = p; self.v.scroll = 0; if p == Page::Past { self.v.past = record::past(); } if p != Page::Cam { self.due = None; self.v.live.count = None; } if p == Page::Pics { if let Some(Stage::New | Stage::Shut) = Some(&self.v.pics.stage) { self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); } else if let Some(f) = self.shelf.film.as_ref().filter(|f| f.plays()) { f.turn(); } self.tend(); }
+            Act::Page(p) => { self.v.page = p; self.v.scroll = 0; if p == Page::Past { self.v.past = record::past(); } self.v.pics.leave(); if p != Page::Cam { self.due = None; self.v.live.count = None; } if p == Page::Pics { if let Some(Stage::New | Stage::Shut) = Some(&self.v.pics.stage) { self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); } else if let Some(f) = self.shelf.film.as_ref().filter(|f| f.plays()) { f.turn(); } self.tend(); }
             Act::Open(i) => if !self.v.asking && self.v.lock.is_some() { let (_, c, m) = page::WAYS[i]; self.v.asking = true; if self.v.page == Page::Cam && c { self.v.live.armed = true; self.v.live.fault = None; } self.v.say = "Say yes in Windows' question to open it.".into(); open(self.h, format!("open {} {}", match (c, m) { (true, true) => "both", (true, _) => "camera", _ => "microphone" }, self.v.set.times[i])); },
             Act::Menu(m) => { self.v.menu = Some(m); self.v.focus = page::chosen(&self.v, m).or(Some(Act::Menu(m))); }
             Act::Time(i, m) => { self.v.set.times[i] = m; self.picked(Menu::Times(i)); }
@@ -89,11 +90,13 @@ impl App {
             Act::Locked => { self.v.set.locked ^= true; self.keep(); }
             Act::Go => self.go(), Act::Bare => { self.v.pics.bare ^= true; if matches!(self.v.pics.stage, Stage::New | Stage::Shut | Stage::Change) { self.v.focus = Some(Act::Field(Field::Word)); } } Act::Cancel => { self.shelf.fresh = None; self.shelf.turn += 1; let p = &mut self.v.pics; p.forget(); p.busy = false; p.note.clear(); p.stage = if self.shelf.secret.is_some() { Stage::Open } else { Stage::New }; }
             Act::Change => { self.v.pics.note.clear(); self.v.pics.stage = Stage::Change; self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); }
-            Act::LockNow => self.shut(), Act::See(i) => { if self.v.pics.view.is_none() { self.shelf.back = self.v.scroll; } self.see(i); }
+            Act::LockNow => self.shut(), Act::See(i) if self.v.pics.picking || held(VK_CONTROL) || held(VK_SHIFT) => self.v.pics.pick(i, held(VK_SHIFT)),
+            Act::Pick => { let p = &mut self.v.pics; p.note.clear(); if p.picking { p.leave(); } else { p.picking = true; } } Act::Many => self.v.pics.every(),
+            Act::See(i) => { if self.v.pics.view.is_none() { self.shelf.back = self.v.scroll; } self.see(i); }
             Act::Step(back) => if let Some(i) = self.v.pics.beside(back) { self.see(i); },
             Act::All => { self.shelf.film = None; let p = &mut self.v.pics; (p.film, p.big) = (None, None); p.note.clear(); self.v.focus = p.view.take().map(Act::See); self.v.scroll = self.shelf.back; }
             Act::Out => if let (Some(i), Some(s), Some(d)) = (self.v.pics.view, self.shelf.secret.clone(), cam::folder()) { let o = &self.v.pics.list[i]; let o = Shot { path: o.path.clone(), front: o.front.clone() }; self.v.pics.busy = true; work(self.shelf.turn, move || Done::Out(shelf::out(&o, &s, &d))); },
-            Act::Bin => if let Some(i) = self.v.pics.view { self.shelf.film = None; let p = self.v.pics.list[i].path.clone(); work(self.shelf.turn, move || { let ok = shelf::bin(&p); Done::Bin(p, ok) }); },
+            Act::Bin => { let p = &mut self.v.pics; let all: Vec<_> = match p.view { Some(i) => vec![p.list[i].path.clone()], None => p.picked.iter().cloned().collect() }; if !all.is_empty() && !p.busy { p.busy = true; p.note.clear(); self.shelf.film = None; p.film = None; work(self.shelf.turn, move || Done::Bin(all.len(), shelf::bin(all))); } },
             Act::Play => if let Some(f) = &self.shelf.film { let (at, long) = f.time(); if !f.plays() && long > 0.0 && at > long - 0.05 { f.go(0.0); } f.turn(); unsafe { SetTimer(self.h, 2, 200, None); } },
             Act::Strict => { self.v.set.strict = !self.v.set.strict; self.keep(); }
             Act::ForgetUses => { self.v.uses.retain(|u| u.to.is_none()); store::save("used.txt", ""); }
@@ -111,8 +114,21 @@ impl App {
     }
     /// What there is, anew.
     fn fill(&mut self) { let Some(d) = cam::folder().map(|d| shelf::dir(&d)) else { return }; match self.shelf.secret.clone() { Some(s) => { self.v.pics.busy = self.v.pics.list.is_empty(); work(self.shelf.turn, move || { let (v, bad) = shelf::list(&d, &s); Done::List(v, bad) }); } None => self.v.pics.count = shelf::count(&d) } }
+    /// The mouse goes on with the button down. A frame begins once it really moved, so a click stays a click.
+    fn draw_band(&mut self, x: i32, y: i32) {
+        let far = self.c.px(6.0); let s = self.v.scroll; let Some(b) = &mut self.shelf.band else { return }; let y = y + s; if !b.on { if (x - b.x).abs() < far && (y - b.y).abs() < far { return; } b.on = true; self.v.pics.picking = true; self.v.pics.note.clear(); self.v.focus = None; unsafe { SetTimer(self.h, 3, 40, None); } }
+        self.v.pics.band = Some([b.x, b.y, x, y]); self.v.pics.picked = b.before.clone(); let q = R::new(b.x.min(x), b.y.min(y) - s, (x - b.x).abs().max(1), (y - b.y).abs().max(1)); let t = self.v.pics.tiles();
+        for i in &self.items { if let Act::See(n) = i.act { let o = i.whole.and(q); if o.w > 0 && o.h > 0 { if let Some(t) = t.iter().find(|t| t.0 == n) { self.v.pics.take(*t, true); } } } } self.again();
+    }
+    /// At the upper or lower edge the page moves along, faster the further out the mouse is.
+    fn glide(&mut self) {
+        if !self.shelf.band.as_ref().is_some_and(|b| b.on) { unsafe { KillTimer(self.h, 3); } return; } let mut p = POINT::default(); unsafe { GetCursorPos(&mut p); windows_sys::Win32::Graphics::Gdi::ScreenToClient(self.h, &mut p); } let (top, low, e) = (self.c.px(60.0), self.c.h - self.v.pics.bar(&self.c), self.c.px(30.0));
+        let by = if p.y < top + e { p.y - top - e } else if p.y > low - e { p.y - low + e } else { 0 }; let to = (self.v.scroll + by.clamp(-e * 2, e * 2) / 2).clamp(0, self.v.most); if to != self.v.scroll { let d = to - self.v.scroll; self.v.scroll = to; for i in &mut self.items { if matches!(i.act, Act::See(_)) { i.whole.y -= d; } } self.draw_band(p.x, p.y); }
+    }
+    /// The button is up or taken away. Returns whether there was a frame.
+    fn end_band(&mut self) -> bool { self.v.pics.band = None; let on = self.shelf.band.take().is_some_and(|b| b.on); if on { unsafe { KillTimer(self.h, 3); } self.again(); } on }
     /// Everything that was open is forgotten.
-    fn shut(&mut self) { if self.shelf.secret.is_none() && self.shelf.fresh.is_none() { return; } self.shelf.film = None; self.shelf.secret = None; self.shelf.fresh = None; self.shelf.enter = false; self.shelf.turn += 1; self.v.pics.shut(); if self.shelf.file.is_none() && self.v.pics.stage == Stage::Shut { self.v.pics.stage = Stage::New; } if self.v.page == Page::Pics { self.c.pixels().fill(0); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); self.again(); }
+    fn shut(&mut self) { if self.shelf.secret.is_none() && self.shelf.fresh.is_none() { return; } self.end_band(); self.shelf.film = None; self.shelf.secret = None; self.shelf.fresh = None; self.shelf.enter = false; self.shelf.turn += 1; self.v.pics.shut(); if self.shelf.file.is_none() && self.v.pics.stage == Stage::Shut { self.v.pics.stage = Stage::New; } if self.v.page == Page::Pics { self.c.pixels().fill(0); self.v.scroll = 0; self.v.focus = Some(Act::Field(Field::Word)); } self.fill(); self.again(); }
     fn go(&mut self) {
         if self.v.pics.busy { self.shelf.enter = self.v.pics.stage == Stage::Shut; return; } self.v.pics.note.clear();
         // While one is being tried the next one can be typed: nothing of it gets lost.
@@ -143,9 +159,13 @@ impl App {
                 if bad { self.shelf.sure = false; self.v.pics.stage = Stage::Change; self.v.pics.note = "Something changed the key file. Your pictures are still there. Choose a password anew, so that the file is whole again.".into(); self.v.focus = Some(Act::Field(Field::Word)); } else { if let Some(o) = self.shelf.keep.as_ref().filter(|o| o.at.iter().any(|p| std::fs::read_to_string(p).ok().and_then(|s| KeyFile::read(&s).ok()).as_ref() != Some(&k))) { if let Err(e) = o.write(&k) { self.v.pics.note = e; } } self.shelf.sure = true; self.v.pics.stage = Stage::Open; self.v.focus = None; self.v.keys = false; }
                 self.shelf.file = Some(k); self.fill();
             }
-            Done::List(v, bad) => { let p = &mut self.v.pics; let at = p.view.and_then(|i| p.list.get(i)).map(|s| s.path.clone()); p.list = v; p.bad = bad; p.small.clear(); p.big = None; p.view = at.and_then(|a| p.list.iter().position(|s| s.path == a)); if p.view.is_none() { p.film = None; self.shelf.film = None; } }
+            Done::List(v, bad) => { let p = &mut self.v.pics; let at = p.view.and_then(|i| p.list.get(i)).map(|s| s.path.clone()); p.list = v; p.bad = bad; p.from = None; let there: std::collections::HashSet<_> = p.list.iter().map(|s| s.path.clone()).collect(); p.picked.retain(|f| there.contains(f)); p.small.clear(); p.big = None; p.view = at.and_then(|a| p.list.iter().position(|s| s.path == a)); if p.view.is_none() { p.film = None; self.shelf.film = None; } }
             Done::Out(r) => self.v.pics.note = match r { Ok(p) => format!("An ordinary copy that everybody can read is now in {}.", p.parent().unwrap_or(&p).display()), Err(e) => e },
-            Done::Bin(p, ok) => if ok { let v = &mut self.v.pics; let at = v.list.iter().position(|s| s.path == p); if let Some(at) = at { v.list.remove(at); } v.small.clear(); let n = v.list.len(); if let Some(i) = v.view { if n == 0 { self.act(Act::All); } else { self.see(i.min(n - 1)); } } self.v.pics.note = "It is in Windows' Recycle Bin, still locked.".into(); } else { self.v.pics.note = "It couldn't be put into the bin.".into(); },
+            Done::Bin(n, gone) => {
+                let gone: std::collections::HashSet<_> = gone.into_iter().collect(); let v = &mut self.v.pics; v.list.retain(|s| !gone.contains(&s.path)); v.picked.retain(|f| !gone.contains(f)); v.from = None; v.small.clear(); v.big = None; let left = v.list.len();
+                if let Some(i) = v.view { if left == 0 { self.act(Act::All); } else { self.see(i.min(left - 1)); } }
+                self.v.pics.note = match (n, gone.len()) { (1, 1) => "It is in Windows' Recycle Bin, still locked.".into(), (1, _) => "It couldn't be put into the bin.".into(), (n, g) if n == g => format!("{g} are in Windows' Recycle Bin, still locked."), (n, g) => format!("{g} are in the bin, {} couldn't be put there.", n - g) };
+            }
         } } self.again();
     }
     fn see(&mut self, i: usize) {
@@ -229,7 +249,7 @@ impl App {
         let mut order: Vec<&Item> = all[all.len().min(3)..].to_vec(); if self.v.menu.is_some() { order = all.clone(); } else { order.extend(&all[..all.len().min(3)]); } let n = order.len();
         let at = self.v.focus.as_ref().and_then(|f| order.iter().position(|i| i.act == *f)); let to = match at { None => if back { n - 1 } else { 0 }, Some(i) => (i + if back { n - 1 } else { 1 }) % n }; let i = order[to]; self.v.focus = Some(i.act.clone());
         // What lies further up or down comes into sight.
-        let (top, r) = (self.c.px(60.0), i.whole); if self.v.menu.is_none() && r.x >= self.c.px(170.0) && !matches!(i.act, Act::Min | Act::Max | Act::Quit) { let d = self.c.px(12.0); if r.y < top { self.v.scroll += r.y - top - d; } else if r.bottom() > self.c.h { self.v.scroll += (r.bottom() - self.c.h + d).min(r.y - top); } self.v.scroll = self.v.scroll.clamp(0, self.v.most); } self.again();
+        let (top, r) = (self.c.px(60.0), i.whole); if self.v.menu.is_none() && r.x >= self.c.px(170.0) && !matches!(i.act, Act::Min | Act::Max | Act::Quit) { let d = self.c.px(12.0); if r.y < top { self.v.scroll += r.y - top - d; } else if r.bottom() > self.c.h - self.v.pics.bar(&self.c) { self.v.scroll += (r.bottom() - self.c.h + self.v.pics.bar(&self.c) + d).min(r.y - top); } self.v.scroll = self.v.scroll.clamp(0, self.v.most); } self.again();
     }
     /// What the lock's answer can change on the page. The same again isn't drawn again.
     fn seen(&self) -> (String, [(bool, u32, u32); 2], usize, Option<sekisho::gate::Past>, String) { (page::state(&self.v).1, self.v.lock.unwrap_or_default().map(|s| (s.open, s.held, s.on)), self.v.past.len(), self.v.past.last().copied(), self.v.say.clone()) }
@@ -288,6 +308,7 @@ unsafe fn icon(size: i32) -> HICON {
 
 /// The text that was copied last.
 unsafe fn pasted(h: HWND) -> Zeroizing<String> { use windows_sys::Win32::System::{DataExchange::*, Memory::*}; let mut o = Zeroizing::new(String::new()); if OpenClipboard(h) == 0 { return o; } let d = GetClipboardData(13); if !d.is_null() { let p = GlobalLock(d) as *const u16; if !p.is_null() { let most = GlobalSize(d) / 2; let n = (0..most.min(400)).take_while(|i| *p.add(*i) != 0).count(); *o = String::from_utf16_lossy(std::slice::from_raw_parts(p, n)); GlobalUnlock(d); } } CloseClipboard(); o }
+fn held(k: u16) -> bool { unsafe { GetKeyState(k as i32) < 0 } }
 fn lo(l: LPARAM) -> i32 { l as i16 as i32 } fn hi(l: LPARAM) -> i32 { (l >> 16) as i16 as i32 }
 unsafe fn show(h: HWND) { if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); } else { ShowWindow(h, SW_SHOW); } SetForegroundWindow(h); }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -303,11 +324,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_NCMOUSEMOVE => { with(|a| { let n = (w == HTMAXBUTTON as usize).then_some(Act::Max); if a.v.hover != n { a.v.hover = n; a.again(); } if !a.inside { a.inside = true; let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: h, dwHoverTime: 0 }; TrackMouseEvent(&mut t); } }); }
         WM_NCLBUTTONDOWN if w == HTMAXBUTTON as usize => return 0,
         WM_NCLBUTTONUP if w == HTMAXBUTTON as usize => { let c = if IsZoomed(h) != 0 { SC_RESTORE } else { SC_MAXIMIZE }; SendMessageW(h, WM_SYSCOMMAND, c as usize, 0); return 0; }
-        WM_MOUSEMOVE => { with(|a| { if a.drag.is_some() { return a.slide(lo(l)); } let n = a.at(lo(l), hi(l)).map(|i| i.act.clone()); if a.v.hover != n { a.v.hover = n; a.again(); } if !a.inside { a.inside = true; let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 }; TrackMouseEvent(&mut t); } }); return 0; }
+        WM_MOUSEMOVE => { with(|a| { if a.drag.is_some() { return a.slide(lo(l)); } if a.shelf.band.is_some() { return a.draw_band(lo(l), hi(l)); } let n = a.at(lo(l), hi(l)).map(|i| i.act.clone()); if a.v.hover != n { a.v.hover = n; a.again(); } if !a.inside { a.inside = true; let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 }; TrackMouseEvent(&mut t); } }); return 0; }
         WM_MOUSELEAVE | WM_NCMOUSELEAVE => { with(|a| { a.inside = false; a.v.hover = None; a.again(); }); }
-        WM_LBUTTONDOWN => { with(|a| { if let Some((k @ (Act::Hand(_) | Act::Seek), r)) = a.at(lo(l), hi(l)).map(|i| (i.act.clone(), i.r)) { a.drag = Some((k.clone(), r)); a.v.keys = false; a.v.focus = Some(k); SetCapture(h); a.slide(lo(l)); } }); return 0; }
-        WM_CAPTURECHANGED => { with(|a| a.drag = None); return 0; }
-        WM_LBUTTONUP => { if with(|a| a.drag.take().is_some()).unwrap_or(false) { ReleaseCapture(); return 0; } let c = with(|a| { a.v.keys = false; let x = a.at(lo(l), hi(l)).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
+        WM_LBUTTONDOWN => { with(|a| { if let Some((k @ (Act::Hand(_) | Act::Seek), r)) = a.at(lo(l), hi(l)).map(|i| (i.act.clone(), i.r)) { a.drag = Some((k.clone(), r)); a.v.keys = false; a.v.focus = Some(k); SetCapture(h); a.slide(lo(l)); }
+            else if a.v.page == Page::Pics && a.v.menu.is_none() && a.v.pics.stage == Stage::Open && a.v.pics.view.is_none() && !a.v.pics.list.is_empty() && lo(l) >= a.c.px(170.0) && (a.c.px(60.0)..a.c.h - a.v.pics.bar(&a.c)).contains(&hi(l)) && a.at(lo(l), hi(l)).is_none_or(|i| matches!(i.act, Act::See(_))) { a.shelf.band = Some(Band { x: lo(l), y: hi(l) + a.v.scroll, on: false, before: a.v.pics.picked.clone() }); SetCapture(h); } }); return 0; }
+        WM_CAPTURECHANGED => { with(|a| { a.drag = None; a.end_band(); }); return 0; }
+        WM_LBUTTONUP => { if let Some(on) = with(|a| a.shelf.band.is_some().then(|| a.end_band())).flatten() { ReleaseCapture(); if on { return 0; } } if with(|a| a.drag.take().is_some()).unwrap_or(false) { ReleaseCapture(); return 0; } let c = with(|a| { a.v.keys = false; let x = a.at(lo(l), hi(l)).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         WM_MOUSEWHEEL => { with(|a| { if a.v.menu.is_none() { let d = (w >> 16) as i16 as i32 * a.c.px(100.0) / 120; a.v.scroll = (a.v.scroll - d).clamp(0, a.v.most); a.again(); } }); return 0; }
         WM_KEYDOWN => { let c = with(|a| { a.caps(); let page = a.c.h - a.c.px(120.0); match w as u16 {
             VK_TAB => a.step(GetKeyState(VK_SHIFT as i32) < 0), VK_DOWN | VK_UP if a.v.menu.is_some() => a.step(w as u16 == VK_UP),
@@ -316,7 +338,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             VK_RETURN | VK_SPACE => if let Some(x) = a.v.focus.clone() { if a.items.iter().any(|i| i.act == x && !i.dead) { a.v.keys = true; return a.act(x); } },
             VK_LEFT | VK_RIGHT if matches!(a.v.focus, Some(Act::Hand(_))) => if let Some(Act::Hand(k)) = a.v.focus { if let Some(o) = a.knob(k) { a.v.keys = true; a.hand(k, Some(o.next(w as u16 == VK_RIGHT))); } },
             VK_LEFT | VK_RIGHT if a.v.page == Page::Pics && a.v.pics.view.is_some() => { let on = w as u16 == VK_RIGHT; if let (Some(Act::Seek), Some(f)) = (&a.v.focus, &a.shelf.film) { a.v.keys = true; f.go(f.time().0 + if on { 5.0 } else { -5.0 }); a.film(); } else { a.act(Act::Step(!on)); } }
-            VK_ESCAPE if a.v.menu.is_none() && a.v.page == Page::Pics => { if a.v.pics.view.is_some() { a.act(Act::All); } else if matches!(a.v.pics.stage, Stage::Change | Stage::Show(_)) && !a.v.pics.busy { a.act(Act::Cancel); } }
+            0x41 if GetKeyState(VK_CONTROL as i32) < 0 && a.v.page == Page::Pics && a.v.pics.stage == Stage::Open && a.v.pics.view.is_none() => { a.v.pics.picked.clear(); a.act(Act::Many); }
+            VK_DELETE if a.v.page == Page::Pics && a.v.pics.stage == Stage::Open => { a.act(Act::Bin); }
+            VK_ESCAPE if a.v.menu.is_none() && a.v.page == Page::Pics => { if a.v.pics.view.is_some() { a.act(Act::All); } else if a.v.pics.picking { a.end_band(); a.act(Act::Pick); } else if matches!(a.v.pics.stage, Stage::Change | Stage::Show(_)) && !a.v.pics.busy { a.act(Act::Cancel); } }
             VK_ESCAPE => { a.act(Act::Away); } k => { let d = match k { VK_DOWN => a.c.px(60.0), VK_UP => -a.c.px(60.0), VK_NEXT => page, VK_PRIOR => -page, VK_HOME => -a.v.scroll, VK_END => a.v.most, _ => 0 }; if d != 0 && a.v.menu.is_none() { a.v.scroll = (a.v.scroll + d).clamp(0, a.v.most); a.again(); } }
         } None }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         WM_CHAR => { with(|a| a.letter(w as u16)); return 0; }
@@ -326,7 +350,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             access::FOCUS => { if let Some(x) = a.items.iter().find(|i| access::id(&i.act) == l as u64).map(|i| i.act.clone()) { a.v.focus = Some(x); a.again(); } None }
             access::WRITE => { let t = access::text(); let x = a.items.iter().find(|i| access::id(&i.act) == l as u64).map(|i| i.act.clone()); if let (Some(Act::Field(f)), false) = (&x, a.held()) { a.v.pics.typed[*f as usize] = t.chars().filter(|c| !c.is_control()).take(200).collect::<String>().into(); a.v.focus = x; a.again(); return None; } if let (Some(Act::Seek), Ok(n), Some(f)) = (&x, t.trim().parse::<f64>(), &a.shelf.film) { f.go(f.time().1 * n / 100.0); a.film(); return None; } if let (Some(Act::Hand(k)), Ok(n)) = (x, t.trim().parse::<f32>()) { if let Some(o) = a.knob(k) { a.hand(k, Some(o.at(n / 100.0))); } } None } _ => None
         }); if c.is_none() { access::looked(None); } if let Some(Some(c)) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
-        WM_LOCK => { with(App::heard); return 0; } WM_WHO => { with(App::who); return 0; } WM_FRAME => { if with(App::frame).is_none() { FRAME.store(false, SeqCst); } return 0; } WM_TIMER => { with(if w == 2 { App::film } else { App::tick }); return 0; } WM_PICS => { if with(App::done).is_none() { post(WM_PICS); } return 0; } WM_PLAY => { with(App::film); return 0; }
+        WM_LOCK => { with(App::heard); return 0; } WM_WHO => { with(App::who); return 0; } WM_FRAME => { if with(App::frame).is_none() { FRAME.store(false, SeqCst); } return 0; } WM_TIMER => { with(match w { 2 => App::film, 3 => App::glide, _ => App::tick }); return 0; } WM_PICS => { if with(App::done).is_none() { post(WM_PICS); } return 0; } WM_PLAY => { with(App::film); return 0; }
         // Windows was locked, or the PC goes to sleep.
         0x2b1 if w == 7 => { with(App::shut); return 0; } WM_POWERBROADCAST if w == 4 => { with(App::shut); }
         WM_ASKED => { with(|a| { a.v.asking = false; a.v.say = std::mem::take(&mut *lock(&ASKED)); if !a.v.say.is_empty() && !a.v.can(0) { a.v.live.armed = false; } a.again(); }); return 0; }
@@ -359,7 +383,7 @@ fn main() { unsafe {
     // In the middle, and never larger than the screen.
     let (title, w, t) = (wide("Sekisho"), (1280 * d / 96).min(sw), (800 * d / 96).min(st)); let h = CreateWindowExW(0, c.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, s.left + (sw - w) / 2, s.top + (st - t) / 2, w, t, null_mut(), null_mut(), me, null()); if h.is_null() { return; }
     WINDOW.store(h as isize, SeqCst); let mut v = View::new(here); v.set = store::Set::read(&store::load("settings.txt")); v.uses = store::uses(&store::load("used.txt")); v.past = record::past();
-    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None, drag: None, shelf: Shelf { keep: None, file: None, sure: false, secret: None, fresh: None, film: None, turn: 0, last: Instant::now(), back: 0, half: 0, enter: false } }; a.look(); a.find(); APP.with(|x| *x.borrow_mut() = Some(a));
+    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None, drag: None, shelf: Shelf { keep: None, file: None, sure: false, secret: None, fresh: None, film: None, turn: 0, last: Instant::now(), back: 0, half: 0, enter: false, band: None } }; a.look(); a.find(); APP.with(|x| *x.borrow_mut() = Some(a));
     // The shadow and the round corners stay Windows' own.
     let e = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }; DwmExtendFrameIntoClientArea(h, &e); SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER); ShowWindow(h, SW_SHOW);
     windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(h, 0); keep_asking(); who::watch(|| post(WM_WHO));
