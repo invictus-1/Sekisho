@@ -69,8 +69,6 @@ const PICS: &str = "M4 5h16v14H4zM4 16l5-5 4 4 2.5-2.5L20 17M15.5 8.5h.01";
 const GATE: &str = "M3 6h18M5 9h14M7 6v14M17 6v14M12 9v11";
 const PAST: &str = "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM12 7.5V12l3 2";
 const MIC: &str = "M12 4a3 3 0 0 0-3 3v4a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3zM6 11a6 6 0 0 0 12 0M12 17v3";
-/// The sign in the corner of the screen and on the taskbar.
-pub const MARK: &str = GATE;
 
 struct Pen<'a> { c: &'a mut Canvas, v: &'a View, t: &'static Theme, items: Vec<Item> }
 impl Pen<'_> {

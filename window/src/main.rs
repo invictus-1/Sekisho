@@ -397,12 +397,8 @@ impl App {
     fn balloon(&self, head: &str, s: &str) { if self.tray { let mut n = self.note(NIF_INFO); put(&mut n.szInfoTitle, head); put(&mut n.szInfo, s); n.dwInfoFlags = NIIF_USER | NIIF_NOSOUND; unsafe { Shell_NotifyIconW(NIM_MODIFY, &n); } } }
 }
 fn put(to: &mut [u16], s: &str) { let n = to.len() - 1; for (t, c) in to[..n].iter_mut().zip(s.encode_utf16()) { *t = c; } }
-/// The gate as a picture for the taskbar and the corner.
-unsafe fn icon(size: i32) -> HICON {
-    let k = size as f32 / 24.0; let m = path::stroke(&path::map(&path::parse(page::MARK), |x, y| (x * k, y * k)), (2.4 * k).max(1.4), size as usize, size as usize);
-    let mut b: BITMAPINFO = std::mem::zeroed(); b.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() }; let mut p = null_mut(); let col = CreateDIBSection(null_mut(), &b, DIB_RGB_COLORS, &mut p, null_mut(), 0); if col.is_null() { return null_mut(); }
-    for (o, a) in std::slice::from_raw_parts_mut(p as *mut u32, m.len()).iter_mut().zip(&m) { *o = (*a as u32) << 24 | 0xe0563b; } let none = vec![0u8; ((size + 15) / 16 * 2 * size) as usize]; let mask = CreateBitmap(size, size, 1, 1, none.as_ptr() as _); let i = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: col }; let r = CreateIconIndirect(&i); DeleteObject(col); DeleteObject(mask); r
-}
+/// The program's own icon, for the taskbar and the corner.
+unsafe fn icon(size: i32) -> HICON { LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, size, size, 0) as _ }
 
 /// The text that was copied last.
 unsafe fn copied(h: HWND, s: &str) -> bool { use windows_sys::Win32::System::{DataExchange::*, Memory::*};
