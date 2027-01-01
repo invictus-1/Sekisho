@@ -1,5 +1,5 @@
 # The gate in the throwaway Windows, with the made-up camera of tests/camera. Never on a real PC: it installs a service and switches cameras off.
-#   python Security/fast/box.py 関所/tests/gate.ps1 sekisho-gate.exe probe.exe fakecam.dll
+#   python Security/fast/box.py 関所/tests/gate.ps1 sekisho-gate.exe probe.exe fakecam.dll silence.exe
 if ($env:USERNAME -ne 'WDAGUtilityAccount') { 'Only in the throwaway Windows.'; exit 1 }
 $ErrorActionPreference = 'Continue'; $script:bad = 0; $C = 'C:\cam'; $id = '{5b0f6a52-7d1e-4c39-9a44-0c2b8f6e1d77}'
 function Check($what, $ok, $more = '') { if ($ok) { "ok   $what" } else { $script:bad++; "BAD  $what  $more" } }
@@ -56,6 +56,17 @@ $t = cmd /c '"C:\Program Files\Sekisho\Give everything back.cmd" quiet'; Check '
 & $G install | Out-Null; Check 'installed again, closed again' (Off)
 $said = & $G uninstall 2>&1; Check 'it takes itself away' ($LASTEXITCODE -eq 0) "$said"; Check 'the camera is on' (-not (Off)); Check 'and works' (Until 5 { Sees })
 Check 'nothing is left' (-not (Get-Service SekishoGate -EA 0) -and -not (Test-Path 'HKLM:\SOFTWARE\Sekisho') -and -not (Test-Path 'C:\Program Files\Sekisho'))
+
+# The sound that stops for a moment while a microphone goes off. There is no microphone in here: whether that cuts a listener is tried with a real one.
+function Sound { (Get-Service Audiosrv).Status -eq 'Running' }; function Note { @((Get-ItemProperty 'HKLM:\SOFTWARE\Sekisho\Gate' -EA 0).Silenced | ? { $_ }).Count }; $q = "$C\silence.exe"
+Start-Service Audiosrv -EA 0; Check 'the sound runs in here' (Until 10 { Sound }); Check 'nobody listens' ((& $q listened) -match 'listened false')
+$k = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged\made-up'; New-Item $k -Force | Out-Null; New-ItemProperty $k LastUsedTimeStart -PropertyType QWord -Value 5 | Out-Null; New-ItemProperty $k LastUsedTimeStop -PropertyType QWord -Value 0 | Out-Null
+Check 'somebody who listens is seen' ((& $q listened) -match 'listened true'); Set-ItemProperty $k LastUsedTimeStop 6; Check 'and that they stopped' ((& $q listened) -match 'listened false')
+$s = & $q pause; Check 'the sound stops, and it is written down' ($s -match 'pause true' -and -not (Sound) -and (Note) -ge 1) $s; $s = & $q back; Check 'and comes back' ($s -match 'back true' -and (Sound) -and (Note) -eq 0) $s
+Stop-Service Audiosrv -Force; $s = (& $q pause) + (& $q back); Check 'sound somebody else stopped stays stopped' (-not (Sound) -and (Note) -eq 0) $s; Start-Service Audiosrv
+& $G install | Out-Null; & $q pause | Out-Null; $was = -not (Sound); taskkill /f /pid (Get-CimInstance Win32_Service -Filter "Name='SekishoGate'").ProcessId | Out-Null; Check 'after a crash in the middle the sound comes back' ($was -and (Until 15 { (Sound) -and (Note) -eq 0 }))
+Stop-Service SekishoGate; & $q pause | Out-Null; $was = -not (Sound); $t = cmd /c '"C:\Program Files\Sekisho\Give everything back.cmd" quiet'; Check 'the way back by hand brings the sound too' ($was -and (Sound) -and (Note) -eq 0) "$t"
+& $G install | Out-Null; Stop-Service SekishoGate; & $q pause | Out-Null; $was = -not (Sound); $said = & $G uninstall 2>&1; Check 'taking it away brings the sound too' ($was -and (Sound) -and -not (Test-Path 'HKLM:\SOFTWARE\Sekisho')) "$said"
 
 # Unplugged while it is switched off
 & $G install | Out-Null; $was = Off; Unplug; $gone = -not (Dev); $said = & $G uninstall 2>&1; $m = Plug; $null = Until 10 { Dev }

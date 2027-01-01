@@ -6,6 +6,7 @@ pub mod pipe;
 pub mod record;
 pub mod service;
 pub mod setup;
+pub mod sound;
 
 use windows_sys::Win32::{Foundation::*, Security::*, System::{SystemInformation::GetTickCount64, Threading::*}};
 

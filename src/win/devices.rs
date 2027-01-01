@@ -66,5 +66,7 @@ pub fn on(id: &str) -> bool {
     if marked(d) { let f = flags(d) & !(CONFIGFLAG_DISABLED as u32); unsafe { CM_Set_DevNode_Registry_PropertyW(d, CM_DRP_CONFIGFLAGS, &f as *const u32 as _, 4, 0); } }
     !marked(d)
 }
+/// After a refusal Windows notes "off" for the next start, and that note may stand in the way of the next try.
+pub fn unmark(id: &str) { if let Some(d) = find(id, CM_LOCATE_DEVNODE_NORMAL) { if marked(d) { unsafe { CM_Enable_DevNode(d, 0); } } } }
 fn flags(d: u32) -> u32 { let (mut f, mut t, mut n) = (0u32, 0, 4); let r = unsafe { CM_Get_DevNode_Registry_PropertyW(d, CM_DRP_CONFIGFLAGS, &mut t, &mut f as *mut u32 as _, &mut n, 0) }; if r == CR_SUCCESS && t == REG_DWORD { f } else { 0 } }
 fn marked(d: u32) -> bool { flags(d) & CONFIGFLAG_DISABLED as u32 != 0 }

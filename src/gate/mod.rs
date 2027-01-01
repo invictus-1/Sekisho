@@ -65,6 +65,14 @@ impl Quarrel {
     pub fn busy(&self) -> bool { !self.tries.is_empty() }
 }
 
+/// Cutting off a listener silences the whole PC for a moment. When even that didn't help, it waits longer before it does it again.
+#[derive(Default)]
+pub struct Calm { failed: u32, after: u64 }
+impl Calm {
+    pub fn may(&self, now: u64) -> bool { now >= self.after }
+    pub fn went(&mut self, well: bool, now: u64) { if well { *self = Calm::default(); } else { self.failed += 1; self.after = now + match self.failed { 1 => 30_000, 2 => 300_000, _ => 1_800_000 }; } }
+}
+
 /// How a device stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stands { On, Off, Away }
@@ -113,6 +121,10 @@ mod tests {
         let mut q = Quarrel::default(); let mut n = 0;
         for t in (0..60_000).step_by(100) { if q.may("a", t) { n += 1; } } assert_eq!(n, 5); assert!(q.may("b", 100)); assert!(q.busy());
         assert!(q.may("a", 200_000)); assert!(!q.may("a", 200_100));
+    }
+    #[test] fn silence_stays_rare() {
+        let (mut c, mut n) = (Calm::default(), 0); for t in (0..3_600_000).step_by(3_000) { if c.may(t) { n += 1; c.went(false, t); } } assert_eq!(n, 4);
+        c.went(true, 3_600_000); assert!(c.may(3_600_000));
     }
     #[test] fn what_others_switched_off_stays_off() {
         for open in [false, true] { for s in [Stands::Off, Stands::Away] { assert_eq!(step(open, s, false), Step::Nothing); } }

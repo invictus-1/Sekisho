@@ -3,9 +3,9 @@
 //! The service: keeps the gate. It starts closed. It opens when somebody with a yes asks, closes when the time is over, and
 //! switches off whatever is plugged in or switched on meanwhile. It starts no programs, loads nothing but Windows' own
 //! parts, and never goes online.
-use super::{devices, now, pipe, record, wide, Handle};
-use crate::gate::{step, Gate, Order, Quarrel, Stands, Step, KINDS};
-use std::{ffi::c_void, ptr::{null, null_mut}, sync::{atomic::{AtomicPtr, AtomicU32, Ordering::SeqCst}, mpsc}, time::Duration};
+use super::{devices, now, pipe, record, sound, wide, Handle};
+use crate::gate::{step, Calm, Gate, Kind, Order, Quarrel, Stands, Step, KINDS};
+use std::{ffi::c_void, ptr::{null, null_mut}, sync::{atomic::{AtomicPtr, AtomicU32, Ordering::SeqCst}, mpsc}, time::{Duration, Instant}};
 use windows_sys::{core::PWSTR, Win32::{Devices::DeviceAndDriverInstallation::*, Foundation::*, Storage::FileSystem::DELETE, System::{Services::*, Threading::*}}};
 
 pub const NAME: &str = "SekishoGate";
@@ -41,7 +41,7 @@ unsafe extern "system" fn main(_: u32, _: *mut PWSTR) {
     let mut f: CM_NOTIFY_FILTER = std::mem::zeroed(); f.cbSize = size_of::<CM_NOTIFY_FILTER>() as u32; f.Flags = CM_NOTIFY_FILTER_FLAG_ALL_DEVICE_INSTANCES; f.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE;
     let mut watch = null_mut(); let watching = CM_Register_Notification(&f, null(), Some(changed), &mut watch) == CR_SUCCESS;
     // First closed, then it says that it runs.
-    let (mut gate, mut quarrel, mut failed) = (Gate::default(), Quarrel::default(), false); settle(&gate, &mut quarrel, &mut failed);
+    let (mut gate, mut quarrel, mut calm, mut failed) = (Gate::default(), Quarrel::default(), Calm::default(), false); settle(&gate, &mut quarrel, &mut calm, &mut failed);
     let (ask, orders) = mpsc::channel::<(Order, mpsc::Sender<String>)>();
     std::thread::spawn(move || {
         let Some(p) = pipe::Pipe::new() else { return };        // nobody can ask then, and it stays closed
@@ -59,7 +59,7 @@ unsafe extern "system" fn main(_: u32, _: *mut PWSTR) {
             waiting.push(back);
         }
         if waiting.is_empty() && WaitForSingleObject(stop, 250) == WAIT_OBJECT_0 { break; }        // a device brings several changes at once
-        settle(&gate, &mut quarrel, &mut failed);
+        settle(&gate, &mut quarrel, &mut calm, &mut failed);
         for w in waiting { let _ = w.send(tell(&gate)); }
     }
     if !watch.is_null() { CM_Unregister_Notification(watch); }
@@ -67,23 +67,35 @@ unsafe extern "system" fn main(_: u32, _: *mut PWSTR) {
 }
 
 /// Brings every device to where it belongs.
-fn settle(gate: &Gate, quarrel: &mut Quarrel, failed: &mut bool) {
-    *failed = false; let t = now();
+fn settle(gate: &Gate, quarrel: &mut Quarrel, calm: &mut Calm, failed: &mut bool) {
+    let before = *failed; *failed = !sound::back(); let t = now();        // after a crash in the middle of it
     for k in KINDS {
         let open = gate.left(k, t).is_some();
         let ours: Vec<String> = record::all().into_iter().filter(|(_, x)| *x == k).map(|(i, _)| i).collect();
         let mut them = ours.clone(); if !open { them.extend(devices::here(k).into_iter().filter(|i| !ours.iter().any(|o| o.eq_ignore_ascii_case(i)))); }
+        let mut close = vec![];
         for id in them {
             let mine = ours.contains(&id);
             match step(open, devices::stands(&id), mine) {
                 Step::Nothing => {}
                 // Not written down means not switched off: it must always be possible to put it back.
-                Step::NoteAndOff => if !(record::put(&id, k) && devices::off(&id)) { *failed = true; },
-                Step::OffAgain => if quarrel.may(&id, t) { OTHERS.fetch_add(1, SeqCst); if !devices::off(&id) { *failed = true; } } else { *failed = true; },
+                Step::NoteAndOff => if record::put(&id, k) { close.push(id); } else { *failed = true; },
+                Step::OffAgain => if quarrel.may(&id, t) { if !before { OTHERS.fetch_add(1, SeqCst); } close.push(id); } else { *failed = true; },
                 Step::Back => if devices::on(&id) { record::strike(&id); } else { *failed = true; },
             }
         }
+        if !close.is_empty() && !shut(k, &close, calm) { *failed = true; }
     }
+}
+/// Switches these off. Whoever listens to a microphone is cut off. True once all of them are off and the sound is back.
+fn shut(k: Kind, ids: &[String], calm: &mut Calm) -> bool {
+    let all = || ids.iter().filter(|i| !devices::off(i)).count() == 0;
+    if k == Kind::Camera { return all(); }
+    // With a listener the sound stops first: a refusal leaves "restart needed" behind. Without one nobody notices anything.
+    let may = calm.may(now()); if !(may && sound::listened()) { if all() { return true; } if !may { return false; } }
+    ids.iter().for_each(|i| devices::unmark(i));
+    sound::pause(); let off = all(); let heard = sound::back();
+    calm.went(off, now()); off && heard
 }
 
 /// One line for each: its name, open or closed, seconds left, how many we hold switched off, how many are on. Then how often others switched one on.
@@ -98,20 +110,21 @@ fn tell(gate: &Gate) -> String {
 
 // ---- for the setup and the window ----
 
-struct Sc(SC_HANDLE);
+pub(super) struct Sc(pub(super) SC_HANDLE);
 impl Drop for Sc { fn drop(&mut self) { if !self.0.is_null() { unsafe { CloseServiceHandle(self.0); } } } }
-fn open(manager: u32, rights: u32) -> Option<(Sc, Sc)> { unsafe { let m = Sc(OpenSCManagerW(null(), null(), manager)); let n = wide(NAME); if m.0.is_null() { return None; } let s = Sc(OpenServiceW(m.0, n.as_ptr(), rights)); (!s.0.is_null()).then_some((m, s)) } }
-fn state(s: &Sc) -> Option<SERVICE_STATUS_PROCESS> { unsafe { let (mut p, mut n): (SERVICE_STATUS_PROCESS, u32) = (std::mem::zeroed(), 0); (QueryServiceStatusEx(s.0, SC_STATUS_PROCESS_INFO, &mut p as *mut _ as _, size_of::<SERVICE_STATUS_PROCESS>() as u32, &mut n) != 0).then_some(p) } }
+pub(super) fn open(name: &str, manager: u32, rights: u32) -> Option<(Sc, Sc)> { unsafe { let m = Sc(OpenSCManagerW(null(), null(), manager)); let n = wide(name); if m.0.is_null() { return None; } let s = Sc(OpenServiceW(m.0, n.as_ptr(), rights)); (!s.0.is_null()).then_some((m, s)) } }
+pub(super) fn state(s: &Sc) -> Option<SERVICE_STATUS_PROCESS> { unsafe { let (mut p, mut n): (SERVICE_STATUS_PROCESS, u32) = (std::mem::zeroed(), 0); (QueryServiceStatusEx(s.0, SC_STATUS_PROCESS_INFO, &mut p as *mut _ as _, size_of::<SERVICE_STATUS_PROCESS>() as u32, &mut n) != 0).then_some(p) } }
 /// The running service's program number.
-pub fn number() -> Option<u32> { let (_m, s) = open(SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS)?; state(&s).filter(|p| p.dwCurrentState == SERVICE_RUNNING).map(|p| p.dwProcessId) }
-pub fn there() -> bool { open(SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS).is_some() }
-fn until(s: &Sc, want: u32, seconds: u64) -> bool { for _ in 0..seconds * 10 { match state(s) { Some(p) if p.dwCurrentState == want => return true, None => return false, _ => std::thread::sleep(Duration::from_millis(100)) } } false }
+pub fn number() -> Option<u32> { let (_m, s) = open(NAME, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS)?; state(&s).filter(|p| p.dwCurrentState == SERVICE_RUNNING).map(|p| p.dwProcessId) }
+pub fn there() -> bool { open(NAME, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS).is_some() }
+pub(super) fn until(s: &Sc, want: u32, end: Instant) -> bool { loop { match state(s) { Some(p) if p.dwCurrentState == want => return true, None => return false, _ if Instant::now() >= end => return false, _ => std::thread::sleep(Duration::from_millis(20)) } } }
+fn seconds(n: u64) -> Instant { Instant::now() + Duration::from_secs(n) }
 
 /// Stops it and waits until its program is gone. True when there is none any more, or none at all.
 pub fn stop() -> bool {
-    let Some((_m, s)) = open(SC_MANAGER_CONNECT, SERVICE_STOP | SERVICE_QUERY_STATUS) else { return !there() }; unsafe {
+    let Some((_m, s)) = open(NAME, SC_MANAGER_CONNECT, SERVICE_STOP | SERVICE_QUERY_STATUS) else { return !there() }; unsafe {
         let p = state(&s).map(|p| p.dwProcessId).filter(|&p| p != 0).map(|p| Handle(OpenProcess(PROCESS_SYNCHRONIZE, 0, p))); let mut x = std::mem::zeroed(); ControlService(s.0, SERVICE_CONTROL_STOP, &mut x);
-        until(&s, SERVICE_STOPPED, 15) && p.is_none_or(|h| h.0.is_null() || WaitForSingleObject(h.0, 5_000) == WAIT_OBJECT_0)
+        until(&s, SERVICE_STOPPED, seconds(25)) && p.is_none_or(|h| h.0.is_null() || WaitForSingleObject(h.0, 5_000) == WAIT_OBJECT_0)
     }
 }
 /// Puts it into Windows' list, or renews its entry: starts with Windows, as Windows itself, with three rights instead of all, and again after a crash.
@@ -129,6 +142,6 @@ pub fn enter(exe: &str) -> bool { unsafe {
     let mut a = [1_000, 5_000, 30_000].map(|ms| SC_ACTION { Type: SC_ACTION_RESTART, Delay: ms }); let f = SERVICE_FAILURE_ACTIONSW { dwResetPeriod: 86_400, lpRebootMsg: null_mut(), lpCommand: null_mut(), cActions: 3, lpsaActions: a.as_mut_ptr() };
     ChangeServiceConfig2W(s.0, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &r as *const _ as _) != 0 && ChangeServiceConfig2W(s.0, SERVICE_CONFIG_FAILURE_ACTIONS, &f as *const _ as _) != 0
 } }
-pub fn start() -> bool { let Some((_m, s)) = open(SC_MANAGER_CONNECT, SERVICE_START | SERVICE_QUERY_STATUS) else { return false }; unsafe { (StartServiceW(s.0, 0, null()) != 0 || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) && until(&s, SERVICE_RUNNING, 30) } }
+pub fn start() -> bool { let Some((_m, s)) = open(NAME, SC_MANAGER_CONNECT, SERVICE_START | SERVICE_QUERY_STATUS) else { return false }; unsafe { (StartServiceW(s.0, 0, null()) != 0 || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) && until(&s, SERVICE_RUNNING, seconds(30)) } }
 /// Out of Windows' list.
-pub fn leave() -> bool { let Some((_m, s)) = open(SC_MANAGER_CONNECT, DELETE) else { return !there() }; unsafe { DeleteService(s.0) != 0 || GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE } }
+pub fn leave() -> bool { let Some((_m, s)) = open(NAME, SC_MANAGER_CONNECT, DELETE) else { return !there() }; unsafe { DeleteService(s.0) != 0 || GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE } }
