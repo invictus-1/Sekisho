@@ -6,6 +6,7 @@ use windows::{core::*, Win32::{Graphics::Imaging::*, System::Com::*}};
 
 /// One that could be opened. Newest first in every list.
 pub struct Shot { pub path: PathBuf, pub front: Front }
+impl Shot { /** The name on the drive, which says nothing. */ pub fn file(&self) -> String { self.path.file_name().unwrap_or_default().to_string_lossy().into_owned() } }
 /// Ready to be drawn, 0xffRRGGBB.
 pub struct Pic { pub w: i32, pub h: i32, pub px: Vec<u32> }
 pub fn dir(pictures: &Path) -> PathBuf { pictures.join("Locked") }
@@ -18,7 +19,7 @@ pub fn list(d: &Path, s: &Secret) -> (Vec<Shot>, usize) {
     let (mut v, mut bad) = (vec![], 0); for path in files(d) { match Sealed::open(&path, s) { Ok((_, front)) => v.push(Shot { path, front }), Err(_) => bad += 1 } } in_order(&mut v); (v, bad)
 }
 /// Newest first. A burst stays in one piece, also when it took longer than a second and something else was taken in the same one.
-fn in_order(v: &mut [Shot]) { let mut last = std::collections::HashMap::<String, u64>::new(); for f in v.iter().map(|s| &s.front).filter(|f| !f.group.is_empty()) { let l = last.entry(f.group.clone()).or_default(); *l = f.at.max(*l); } v.sort_by_cached_key(|s| { let f = &s.front; std::cmp::Reverse(match last.get(&f.group) { Some(l) => (*l, f.group.clone(), f.name.clone()), None => (f.at, f.name.clone(), String::new()) }) }); }
+pub fn in_order(v: &mut [Shot]) { let mut last = std::collections::HashMap::<String, u64>::new(); for f in v.iter().map(|s| &s.front).filter(|f| !f.group.is_empty()) { let l = last.entry(f.group.clone()).or_default(); *l = f.at.max(*l); } v.sort_by_cached_key(|s| { let f = &s.front; std::cmp::Reverse(match last.get(&f.group) { Some(l) => (*l, f.group.clone(), f.name.clone()), None => (f.at, f.name.clone(), String::new()) }) }); }
 pub fn bytes(p: &Path, s: &Secret) -> io::Result<Zeroizing<Vec<u8>>> { let (mut f, _) = Sealed::open(p, s)?; let mut b = Zeroizing::new(Vec::with_capacity(f.len() as usize)); f.read_to_end(&mut b)?; Ok(b) }
 /// As large as fits into `w` and `h`.
 pub fn decode(b: &[u8], w: i32, h: i32) -> Result<Pic> { unsafe {

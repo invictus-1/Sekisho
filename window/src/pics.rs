@@ -1,37 +1,56 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! The page with the locked pictures, drawn from what is known. Like the other pages it asks nobody anything.
-use super::*; use crate::shelf::{Pic, Shot}; use std::{collections::{HashMap, HashSet}, path::PathBuf, rc::Rc}; use zeroize::Zeroizing;
+use super::*; use crate::{folders::{Folders, TOP}, shelf::{self, Pic, Shot}}; use std::{collections::{HashMap, HashSet}, path::PathBuf, rc::Rc}; use zeroize::Zeroizing;
 
 /// How it stands with the key.
 #[derive(Clone, Default, PartialEq)]
 pub enum Stage { /** There was never one. */ #[default] New, /** The recovery key, to be written down. */ Show(Zeroizing<String>), Shut, Open, /** Another password. */ Change, /** The key file can't be read, or is gone. */ Broken(String) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Field { Word, Again, Back }
+pub enum Field { Word, Again, Back, /** Of a folder. */ Name }
+/// A folder gets a name: a new one, or this one another.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Form { New, Call(u32) }
 #[derive(Default)]
 pub struct Pics {
-    pub stage: Stage, /** What is being typed, of each field. */ pub typed: [Zeroizing<String>; 3], /** What is typed can be read. */ pub bare: bool, /** Caps Lock is on. */ pub caps: bool, /** It works on it. */ pub busy: bool, /** What went wrong, or what was done. */ pub note: String,
-    /** So many locked files there are. */ pub count: usize, pub list: Vec<Shot>, /** So many it can't open. */ pub bad: usize, /** The one that is shown large. */ pub view: Option<usize>, pub big: Option<(usize, i32, i32, Rc<Pic>)>, pub small: HashMap<usize, (i32, Rc<Pic>)>,
-    /** Many are being chosen, and these are. */ pub picking: bool, pub picked: HashSet<PathBuf>, /** The one clicked last: with Shift everything from there on. */ pub from: Option<usize>, /** The frame drawn with the mouse, from corner to corner, as on the whole page. */ pub band: Option<[i32; 4]>,
+    pub stage: Stage, /** What is being typed, of each field. */ pub typed: [Zeroizing<String>; 4], /** What is typed can be read. */ pub bare: bool, /** Caps Lock is on. */ pub caps: bool, /** It works on it. */ pub busy: bool, /** What went wrong, or what was done. */ pub note: String,
+    /** So many locked files there are. */ pub count: usize, /** Those in the open folder. */ pub list: Vec<Shot>, /** All others. */ pub rest: Vec<Shot>, pub dirs: Folders, /** The folders are read. */ pub known: bool, /** The open one. */ pub here: u32, /** So many pictures lie in each, with all below. */ pub holds: HashMap<u32, usize>, pub form: Option<Form>, /** Where to? is being asked. */ pub to: bool, /** So many it can't open. */ pub bad: usize, /** The one that is shown large. */ pub view: Option<usize>, pub big: Option<(usize, i32, i32, Rc<Pic>)>, pub small: HashMap<usize, (i32, Rc<Pic>)>,
+    /** Many are being chosen, and these are. */ pub picking: bool, pub picked: HashSet<PathBuf>, pub picked_dirs: HashSet<u32>, /** The one clicked last: with Shift everything from there on. */ pub from: Option<Act>, /** They are being carried, the mouse is here, and over this folder. */ pub carry: Option<(i32, i32, Option<u32>)>, /** The frame drawn with the mouse, from corner to corner, as on the whole page. */ pub band: Option<[i32; 4]>,
     /** Of the video: whether it plays, where it is, how long it is, and whether there is a picture of it. */ pub film: Option<(bool, f64, f64, bool)>,
 }
 impl Pics {
     /// Nothing that was open stays in memory.
-    pub fn shut(&mut self) { self.leave(); self.stage = if matches!(self.stage, Stage::New | Stage::Broken(_)) { self.stage.clone() } else { Stage::Shut }; self.forget(); self.list.clear(); self.small.clear(); self.big = None; self.view = None; self.film = None; self.bad = 0; self.busy = false; self.note.clear(); }
+    pub fn shut(&mut self) { self.leave(); self.stage = if matches!(self.stage, Stage::New | Stage::Broken(_)) { self.stage.clone() } else { Stage::Shut }; self.forget(); self.list.clear(); self.rest.clear(); self.dirs = Folders::default(); self.known = false; self.here = TOP; self.holds.clear(); self.form = None; self.small.clear(); self.big = None; self.view = None; self.film = None; self.bad = 0; self.busy = false; self.note.clear(); }
     pub fn forget(&mut self) { self.typed = Default::default(); self.bare = false; }
     /// Nothing is chosen any more.
-    pub fn leave(&mut self) { self.picking = false; self.picked.clear(); self.from = None; self.band = None; }
-    /// One is clicked while many are being chosen. Of a burst all of them.
-    pub fn pick(&mut self, i: usize, on_to: bool) {
-        self.picking = true; self.note.clear(); let t = self.tiles(); let Some(n) = t.iter().position(|t| t.0 == i) else { return };
-        if let Some(m) = self.from.filter(|_| on_to).and_then(|f| t.iter().position(|t| t.0 == f)) { for t in &t[n.min(m)..=n.max(m)] { self.take(*t, true); } } else { let on = !self.has(i); self.take(t[n], on); } self.from = Some(i);
+    pub fn leave(&mut self) { self.picking = false; self.picked.clear(); self.picked_dirs.clear(); self.from = None; self.band = None; self.carry = None; self.to = false; }
+    /// Everything in its folder, newest first.
+    pub fn arrange(&mut self, mut all: Vec<Shot>) {
+        all.append(&mut self.list); all.append(&mut self.rest); shelf::in_order(&mut all); if !self.dirs.there(self.here) { self.here = TOP; } self.small.clear(); self.big = None; self.from = None; self.holds.clear();
+        for s in all { let d = self.dirs.of(&s.file()); for i in self.dirs.way(d) { *self.holds.entry(i).or_default() += 1; } if d == self.here { self.list.push(s); } else { self.rest.push(s); } }
     }
+    pub fn all(&self) -> impl Iterator<Item = &Shot> { self.list.iter().chain(&self.rest) }
+    /// What lies in the open folder, in the order in which it is drawn.
+    fn row(&self) -> Vec<Act> { self.dirs.under(self.here).into_iter().map(Act::Dir).chain(self.tiles().into_iter().map(|t| Act::See(t.0))).collect() }
+    pub fn chosen(&self) -> usize { self.picked.len() + self.picked_dirs.len() }
+    /// All files that are chosen, with those in the chosen folders.
+    pub fn files(&self) -> Vec<PathBuf> { let d = self.dirs.inside(self.picked_dirs.iter().copied()); self.all().filter(|s| self.picked.contains(&s.path) || d.contains(&self.dirs.of(&s.file()))).map(|s| s.path.clone()).collect() }
+    /// One is clicked while many are being chosen. Of a burst all of them.
+    pub fn pick(&mut self, a: Act, on_to: bool) {
+        self.picking = true; self.note.clear(); let t = self.row(); let Some(n) = t.iter().position(|t| *t == a) else { return };
+        if let Some(m) = self.from.as_ref().filter(|_| on_to).and_then(|f| t.iter().position(|t| t == f)) { self.take(&t[n.min(m)..=n.max(m)], true); } else { let on = !self.took(&a); self.take(&t[n..=n], on); } self.from = Some(a);
+    }
+    pub fn took(&self, a: &Act) -> bool { match a { Act::See(i) => *i < self.list.len() && self.has(*i), Act::Dir(d) => self.picked_dirs.contains(d), _ => false } }
     pub fn has(&self, i: usize) -> bool { self.picked.contains(&self.list[i].path) }
-    pub fn take(&mut self, (i, k): (usize, usize), on: bool) { for s in &self.list[i..i + k] { if on { self.picked.insert(s.path.clone()); } else { self.picked.remove(&s.path); } } }
+    pub fn take(&mut self, all: &[Act], on: bool) {
+        let tiles: HashMap<usize, usize> = self.tiles().into_iter().collect(); for a in all { match a { Act::See(i) => for s in &self.list[*i..*i + tiles.get(i).copied().unwrap_or(0)] { if on { self.picked.insert(s.path.clone()); } else { self.picked.remove(&s.path); } }, Act::Dir(d) => { if on { self.picked_dirs.insert(*d); } else { self.picked_dirs.remove(d); } } _ => {} } }
+    }
     /// All, or none when all are chosen already.
-    pub fn every(&mut self) { self.picking = true; self.note.clear(); if self.picked.len() == self.list.len() { self.picked.clear(); } else { self.picked = self.list.iter().map(|s| s.path.clone()).collect(); } }
+    pub fn every(&mut self) { self.picking = true; self.note.clear(); let d = self.dirs.under(self.here); if self.chosen() == self.list.len() + d.len() { self.picked.clear(); self.picked_dirs.clear(); } else { self.picked = self.list.iter().map(|s| s.path.clone()).collect(); self.picked_dirs = d.into_iter().collect(); } }
+    /// A name or a place is asked for, in place of the pictures.
+    pub fn asks(&self) -> bool { self.form.is_some() || self.to }
     /// So high is the bar at the bottom while many are being chosen.
-    pub fn bar(&self, c: &Canvas) -> i32 { if self.picking && self.view.is_none() && self.stage == Stage::Open { c.px(64.0) } else { 0 } }
+    pub fn bar(&self, c: &Canvas) -> i32 { if self.picking && self.view.is_none() && self.stage == Stage::Open && !self.asks() { c.px(64.0) } else { 0 } }
     /// The next one to look at.
     pub fn beside(&self, back: bool) -> Option<usize> { let i = self.view?; if back { i.checked_sub(1) } else { Some(i + 1).filter(|n| *n < self.list.len()) } }
     /// Those that have a place of their own on the page: of a burst only its first one, and how many it has.
@@ -43,7 +62,7 @@ fn time(s: f64) -> String { let s = s.max(0.0) as u64; if s >= 3600 { format!("{
 fn field(p: &mut Pen, x: i32, y: i32, w: i32, name: &str, f: Field) -> i32 {
     let (t, a) = (p.t, Act::Field(f)); let s = &p.v.pics.typed[f as usize]; let told = p.c.told.take(); p.c.text(SMALL, R::new(x, y, w, p.p(20.0)), t.mut_, name); let b = R::new(x, y + p.p(23.0), w, p.p(38.0)); let on = p.v.focus.as_ref() == Some(&a); p.c.boxed(b, 8.0, t.bg, if on { t.gold } else { t.line }, if on { 2.0 } else { 1.0 });
     // A password shows only how much was typed. Of a long one the end.
-    let show: String = if f == Field::Back || p.v.pics.bare { s.to_string() } else { "•".repeat(s.chars().count()) }; let room = w - p.p(28.0); let mut at = show.char_indices().map(|c| c.0).collect::<Vec<_>>().into_iter(); let mut cut = show.as_str(); while p.c.width(BODY, cut) > room { match at.next() { Some(i) => cut = &show[i..], None => break } }
+    let show: String = if matches!(f, Field::Back | Field::Name) || p.v.pics.bare { s.to_string() } else { "•".repeat(s.chars().count()) }; let room = w - p.p(28.0); let mut at = show.char_indices().map(|c| c.0).collect::<Vec<_>>().into_iter(); let mut cut = show.as_str(); while p.c.width(BODY, cut) > room { match at.next() { Some(i) => cut = &show[i..], None => break } }
     let end = b.x + p.p(12.0) + if cut.is_empty() { 0 } else { p.c.text(BODY, R::new(b.x + p.p(12.0), b.y, room + p.p(4.0), b.h), t.ink, cut) }; if on { let k = p.p(1.5).max(1); p.c.fill(R::new(end + k, b.y + p.p(10.0), k, b.h - p.p(20.0)), t.ink); } p.c.told = told; p.add(b, a, Role::Edit, name); b.bottom() + p.p(14.0)
 }
 /// A box in the middle with a few words, fields and buttons.
@@ -78,15 +97,37 @@ pub fn draw(p: &mut Pen, r: R, need: &mut Need, pic: &mut Option<R>) -> i32 {
         }
         Stage::Shut => { let y = head(p, r, "Pictures", &if s.count == 0 { "Locked. There is nothing in it yet.".to_string() } else { format!("{}, locked.", many(s.count)) }); panel(p, r, y, |p, x, y, w, _| { let mut y = field(p, x, y, w, "Password or recovery key", Field::Word) + p.p(4.0); y = say(p, x, y, w, caps, t.ink); y = say(p, x, y, w, &note, t.acc); buttons(p, x, y, &[(if s.busy { "Opening" } else { "Open" }, Act::Go, s.busy), (bare, Act::Bare, false)]) }) }
         Stage::Broken(why) => { let y = head(p, r, "Pictures", "They can't be opened now."); panel(p, r, y, |p, x, y, w, _| say(p, x, y, w, &format!("{why} It is called key.txt and lies beside your locked pictures. Put it back from a copy of that folder, then start Sekisho again. Until then nothing new is saved, so that nothing lies there unlocked."), t.ink)) }
-        Stage::Open => match s.view.filter(|i| *i < s.list.len()) { Some(i) => one(p, r, i, need, pic), None => grid(p, r, need) },
+        Stage::Open => match s.view.filter(|i| *i < s.list.len()) { Some(i) => one(p, r, i, need, pic), None => match s.form { Some(f) => form(p, r, f), None if s.to => place(p, r), None => grid(p, r, need) } },
     }
 }
+fn form(p: &mut Pen, r: R, f: Form) -> i32 {
+    let s = &p.v.pics; let t = p.t; let (what, about) = match f { Form::New => ("New folder", format!("It will lie in {}. Nobody sees its name from outside.", s.dirs.name(s.here))), Form::Call(i) => ("Rename", format!("It is called {} now.", s.dirs.name(i))) }; let y = head(p, r, what, &about); let note = s.note.clone();
+    panel(p, r, y, |p, x, y, w, _| { let y = field(p, x, y, w, "Name", Field::Name) + p.p(4.0); let y = say(p, x, y, w, &note, t.acc); buttons(p, x, y, &[(if f == Form::New { "Make it" } else { "Rename it" }, Act::Go, false), ("Cancel", Act::Cancel, false)]) })
+}
+/// Where the chosen ones should go: all folders as they lie in each other.
+fn place(p: &mut Pen, r: R) -> i32 {
+    let s = &p.v.pics; let t = p.t; let n = s.chosen(); let end = p.button(r.right(), r.y, "Cancel", "", false, false, Act::Cancel); let mut y = head(p, R::new(r.x, r.y, end - r.x - p.p(12.0), 0), if n == 1 { "Move it to" } else { "Move them to" }, &format!("{n} selected.")); let no = s.dirs.inside(s.picked_dirs.iter().copied());
+    for (i, deep) in s.dirs.tree() {
+        let b = R::new(r.x, y, r.w.min(p.p(560.0)), p.p(44.0)); let a = Act::Put(i); let dead = no.contains(&i) || i == s.here; if !dead && p.hot(&a) { p.c.round(b, 8.0, t.raise); } let x = b.x + p.p(12.0) + p.p(22.0) * (deep as i32).min(12); let c = if dead { t.mut_ } else { t.ink }; p.c.icon(if i == TOP { PICS } else { FOLDER }, x, y + p.p(12.0), p.p(20.0), if dead { t.mut_ } else { t.gold });
+        let name = s.dirs.name(i).to_string(); let told = p.c.told.take(); fit_(p, BODY, R::new(x + p.p(32.0), y, b.right() - x - p.p(40.0), b.h), c, &if i == s.here { format!("{name}, they are here now") } else { name.clone() }); p.c.told = told; p.ring(b, &a); p.add(b, a, Role::Button, name).dead = dead; y += b.h + p.p(2.0);
+    } y
+}
 fn grid(p: &mut Pen, r: R, need: &mut Need) -> i32 {
-    let (v, t) = (p.v, p.t); let s = &v.pics; let tiles = s.tiles(); let gap = p.p(14.0); let top = r.y;
-    let low = s.bar(p.c); let about = if !s.note.is_empty() && !s.picking { s.note.clone() } else if s.busy { "Opening".into() } else if s.list.is_empty() { "Nothing yet. What you take is locked and lands here.".into() } else { format!("{}. They lock again when you are away for 5 minutes.", many(s.list.len())) };
-    let end = p.button(r.right(), top, "Lock now", "", true, false, Act::LockNow); let end = p.button(end - p.p(10.0), top, "Change password", "", false, false, Act::Change); let end = if s.picking || s.list.is_empty() { end } else { p.button(end - p.p(10.0), top, "Select", "", false, false, Act::Pick) }; let mut y = head(p, R::new(r.x, r.y, end - r.x - p.p(12.0), 0), "Pictures", &about);
+    let (v, t) = (p.v, p.t); let s = &v.pics; let tiles = s.tiles(); let dirs = s.dirs.under(s.here); let gap = p.p(14.0); let top = r.y;
+    let low = s.bar(p.c); let about = if !s.note.is_empty() && !s.picking { s.note.clone() } else if s.busy { "Opening".into() } else if s.here != TOP { if s.list.is_empty() && dirs.is_empty() { "Nothing in it yet. Select pictures and press Move.".into() } else { many(s.holds.get(&s.here).copied().unwrap_or(0)) + " in it." } } else if s.list.is_empty() && dirs.is_empty() { "Nothing yet. What you take is locked and lands here.".into() } else { format!("{}. They lock again when you are away for 5 minutes.", many(s.list.len() + s.rest.len())) };
+    let end = p.button(r.right(), top, "Lock now", "", true, false, Act::LockNow); let end = p.button(end - p.p(10.0), top, "Change password", "", false, false, Act::Change); let mut y = head(p, R::new(r.x, r.y, end - r.x - p.p(12.0), 0), s.dirs.name(s.here), &about);
+    // The way back up on the left, what can be done here on the right.
+    let mut x = r.right(); if !s.picking && !(s.list.is_empty() && dirs.is_empty()) { x = p.button(x, y, "Select", "", false, false, Act::Pick) - p.p(8.0); } x = p.button(x, y, "New folder", "", false, !s.known, Act::NewDir) - p.p(8.0); if s.here != TOP { x = p.button(x, y, "Rename", "", false, false, Act::Call) - p.p(8.0); }
+    if s.here != TOP { let up = s.dirs.up(s.here); let a = Act::Enter(up); let w = p.c.width(BODY, "Back") + p.p(30.0); p.button(r.x + w, y, "Back", s.dirs.name(up), false, false, a); if s.carry.is_some_and(|c| c.2 == Some(up)) { p.c.ring(R::new(r.x, y, w, p.p(35.0)), 8.0, t.gold, 2.0); } let way: Vec<_> = s.dirs.way(s.here).iter().map(|i| s.dirs.name(*i).to_string()).collect(); let room = x - r.x - w - p.p(16.0); if room > p.p(60.0) { fit_(p, SMALL, R::new(r.x + w + p.p(12.0), y, room, p.p(35.0)), t.mut_, &way.join("  /  ")); } } y += p.p(49.0);
     if s.bad > 0 { let w = if s.bad == 1 { "1 file can't be opened with your key. It may be damaged, or come from another PC.".to_string() } else { format!("{} files can't be opened with your key. They may be damaged, or come from another PC.", s.bad) }; y += p.c.words(SMALL, R::new(r.x, y, r.w, 0), t.acc, 19.0, &w) + p.p(10.0); }
     let cols = ((r.w + gap) / (p.p(210.0) + gap)).max(1); let w = (r.w - gap * (cols - 1)) / cols; let (ph, h) = (w * 9 / 16, w * 9 / 16 + p.p(34.0)); let seen = R::new(0, p.p(60.0), p.c.w, p.c.h - p.p(60.0) - low); let whole = p.c.clip(R::new(0, 0, p.c.w, p.c.h - low));
+    // Folders first, each one a low tile with its name.
+    let low_h = p.p(54.0); for (n, d) in dirs.iter().enumerate() {
+        let b = R::new(r.x + (n as i32 % cols) * (w + gap), y + (n as i32 / cols) * (low_h + gap), w, low_h); let a = Act::Dir(*d); let on = s.picked_dirs.contains(d); let over = s.carry.is_some_and(|c| c.2 == Some(*d)); let (name, n) = (s.dirs.name(*d).to_string(), s.holds.get(d).copied().unwrap_or(0));
+        if b.and(seen).h > 0 { p.c.boxed(b, 10.0, if p.hot(&a) || over { t.raise } else { t.card }, if on || over { t.gold } else { t.line }, if on || over { 2.5 } else { 1.0 }); let g = p.p(22.0); p.c.icon(if on { TICK } else { FOLDER }, b.x + p.p(14.0), b.y + (b.h - g) / 2, g, t.gold); let told = p.c.told.take(); let tw = w - p.p(58.0); fit_(p, BODY, R::new(b.x + p.p(46.0), b.y + p.p(6.0), tw, p.p(23.0)), t.ink, &name); fit_(p, SMALL, R::new(b.x + p.p(46.0), b.y + p.p(28.0), tw, p.p(19.0)), t.mut_, &if n == 0 { "Empty".to_string() } else { n.to_string() }); p.c.told = told; p.ring(b, &a); }
+        let it = p.add(b, a, if s.picking { Role::Switch } else { Role::Button }, format!("Folder {name}, {n}")); if s.picking { it.on = Some(on); }
+    }
+    y += (dirs.len() as i32 + cols - 1) / cols * (low_h + gap);
     for (n, (i, k)) in tiles.iter().enumerate() {
         let b = R::new(r.x + (n as i32 % cols) * (w + gap), y + (n as i32 / cols) * (h + gap), w, h); let (f, a) = (&s.list[*i].front, Act::See(*i)); let when = format!("{}, {}", day(v, f.at), clock(v, f.at)); let what = if *k > 1 { format!("Burst of {k}") } else if f.video { "Video".into() } else { "Photo".into() };
         if b.and(seen).h > 0 {
@@ -102,14 +143,16 @@ fn grid(p: &mut Pen, r: R, need: &mut Need) -> i32 {
     }
     if let Some([x0, y0, x1, y1]) = s.band { let q = R::new(x0.min(x1), y0.min(y1) - v.scroll, (x1 - x0).abs().max(1), (y1 - y0).abs().max(1)); p.c.tint(q, t.gold, 40); p.c.ring(q, 0.0, t.gold, 1.0); }
     p.c.unclip(whole); if low > 0 {
-        let b = R::new(r.x, p.c.h - low, r.w, low); p.c.fill(R::new(b.x, b.y, b.w, 1), t.line); let n = s.picked.len(); let top = b.y + p.p(15.0);
-        let x = p.button(b.right(), top, "Done", "", false, false, Act::Pick) - p.p(8.0); let x = p.button(x, top, if n == s.list.len() && n > 0 { "Select none" } else { "Select all" }, "", false, s.list.is_empty(), Act::Many) - p.p(8.0); let x = p.button(x, top, if s.busy { "One moment" } else { "To the bin" }, "", true, n == 0 || s.busy, Act::Bin) - p.p(12.0);
+        let b = R::new(r.x, p.c.h - low, r.w, low); p.c.fill(R::new(b.x, b.y, b.w, 1), t.line); let n = s.chosen(); let top = b.y + p.p(15.0);
+        let x = p.button(b.right(), top, "Done", "", false, false, Act::Pick) - p.p(8.0); let x = p.button(x, top, if n == s.list.len() + dirs.len() && n > 0 { "Select none" } else { "Select all" }, "", false, s.list.is_empty() && dirs.is_empty(), Act::Many) - p.p(8.0); let x = p.button(x, top, if s.busy { "One moment" } else { "To the bin" }, "", true, n == 0 || s.busy, Act::Bin) - p.p(8.0); let x = p.button(x, top, "Move", "", false, n == 0 || s.busy || !s.known, Act::Move) - p.p(12.0);
         let word = if !s.note.is_empty() { s.note.clone() } else if n == 0 { "Click them, or draw a frame over them.".into() } else { format!("{n} selected") }; let w = (x - b.x).max(1); let th = p.c.words_h(BODY, w, 21.0, &word); p.c.words(BODY, R::new(b.x, b.y + (b.h - th) / 2, w, 0), t.ink, 21.0, &word);
     }
+    // What is being carried hangs on the mouse.
+    if let Some((x, y, _)) = s.carry { let w = format!("Move {}", s.chosen()); let ww = p.c.width(BADGE, &w) + p.p(20.0); let b = R::new(x + p.p(14.0), y + p.p(10.0), ww, p.p(26.0)); p.c.round(b, 12.0, t.gold); let told = p.c.told.take(); p.c.text_c(BADGE, b, 0x1a1613, &w); p.c.told = told; }
     y + (tiles.len() as i32 + cols - 1) / cols * (h + gap) + low
 }
 fn corners(c: &mut Canvas, q: R, out: u32) { let rad = c.px(10.0).min(q.w / 2).min(q.h / 2); for y in 0..rad { for x in 0..rad { let d = (((rad - x) as f32 - 0.5).powi(2) + ((rad - y) as f32 - 0.5).powi(2)).sqrt() - rad as f32 + 0.5; if d > 0.0 { let a = (d.min(1.0) * 255.0) as u32; for (px, py) in [(q.x + x, q.y + y), (q.right() - 1 - x, q.y + y), (q.x + x, q.bottom() - 1 - y), (q.right() - 1 - x, q.bottom() - 1 - y)] { c.tint(R::new(px, py, 1, 1), out, a); } } } } }
-const TICK: &str = "M5 12.5l4.5 4.5L19 7.5"; const PLAY: &str = "M7 4.5l12 7.5-12 7.5z"; const MANY: &str = "M8 8h12v12H8zM4 16V4h12";
+const FOLDER: &str = "M3.5 6h6l2 2.5h9v10.5h-17z"; const TICK: &str = "M5 12.5l4.5 4.5L19 7.5"; const PLAY: &str = "M7 4.5l12 7.5-12 7.5z"; const MANY: &str = "M8 8h12v12H8zM4 16V4h12";
 /// One of them as large as it fits. Where a video stands, the player lays its own window over it.
 fn one(p: &mut Pen, r: R, i: usize, need: &mut Need, pic: &mut Option<R>) -> i32 {
     let (v, t) = (p.v, p.t); let s = &v.pics; let f = &s.list[i].front; let nh = if s.note.is_empty() { 0 } else { p.c.words_h(BODY, r.w, 21.0, &s.note) + p.p(10.0) }; let bar = nh + if f.video { p.p(118.0) } else { p.p(70.0) }; let b = R::new(r.x, r.y, r.w, (p.c.h - r.y - bar).max(p.p(180.0))); let (fw, fh) = (f.w.max(1) as i64, f.h.max(1) as i64);
