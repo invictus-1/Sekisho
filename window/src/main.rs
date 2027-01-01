@@ -4,19 +4,19 @@
 //! the person. It never goes online and keeps two small text files.
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
-#[allow(dead_code)] mod access; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; mod page; mod store; mod theme; mod who;
-use gfx::Canvas; use page::{Act, Item, Page, View}; use sekisho::win::{pipe, record, service, setup, wide}; use std::{cell::RefCell, ptr::{null, null_mut}, sync::{atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}, Mutex}, time::{Duration, Instant}}; use store::Look;
+#[allow(dead_code)] mod access; #[allow(dead_code)] mod cam; #[cfg(any(test, feature = "made-up"))] mod made; #[allow(dead_code)] mod gfx; #[allow(dead_code)] mod path; mod page; mod store; mod theme; mod who;
+use cam::Cam; use gfx::{Canvas, R}; use page::{Act, Item, Menu, Page, View}; use sekisho::win::{pipe, record, service, setup, wide}; use std::{cell::RefCell, ptr::{null, null_mut}, sync::{atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}, Mutex}, time::{Duration, Instant}}; use store::Look;
 use windows_sys::Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{Com::CoInitializeEx, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*, Time::*}, UI::{Controls::{MARGINS, WM_MOUSELEAVE}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}};
 
 const CLASS: &str = "SekishoWindow";
 /// The lock said something new, somebody began or stopped, the icon in the corner, an opening came to its end, a second start.
-const WM_LOCK: u32 = WM_APP + 1; const WM_WHO: u32 = WM_APP + 2; const WM_TRAY: u32 = WM_APP + 3; const WM_ASKED: u32 = WM_APP + 4; const WM_SHOW: u32 = WM_APP + 6;
+const WM_LOCK: u32 = WM_APP + 1; const WM_WHO: u32 = WM_APP + 2; const WM_TRAY: u32 = WM_APP + 3; const WM_ASKED: u32 = WM_APP + 4; const WM_SHOW: u32 = WM_APP + 6; /** The camera has something new. */ const WM_FRAME: u32 = WM_APP + 7;
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
-static SAID: Mutex<Option<String>> = Mutex::new(None); static ASKED: Mutex<String> = Mutex::new(String::new()); static SOON: AtomicBool = AtomicBool::new(false);
+static SAID: Mutex<Option<String>> = Mutex::new(None); static ASKED: Mutex<String> = Mutex::new(String::new()); static SOON: AtomicBool = AtomicBool::new(false); /** A picture waits already: a slow screen gets fewer, and never a queue of old ones. */ static FRAME: AtomicBool = AtomicBool::new(false);
 fn post(m: u32) { unsafe { PostMessageW(WINDOW.load(SeqCst) as HWND, m, 0, 0); } }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
-struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** The minute last drawn. */ minute: u64 }
+struct App { c: Canvas, v: View, items: Vec<Item>, h: HWND, tray: bool, icon: HICON, warned: bool, /** Who is there: their number, path and name. */ now: Vec<(u32, String, String)>, inside: bool, /** Answers that didn't come, in a row. */ missed: u32, /** The minute last drawn. */ minute: u64, cam: Option<Cam>, /** It was told to let go. */ ending: bool, /** Where the live picture stands. */ pic: Option<R>, /** When the timer takes the picture, and how long the screen flashes. */ due: Option<Instant>, flash: Option<Instant> }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
 
@@ -44,7 +44,7 @@ fn open(h: HWND, what: String) { let h = h as isize; std::thread::spawn(move || 
 impl App {
     fn paint(&mut self) {
         let mut r = RECT::default(); unsafe { GetClientRect(self.h, &mut r); } if r.right <= 0 || r.bottom <= 0 { return; } self.c.resize(r.right, r.bottom); self.v.now = unix(); self.v.big = unsafe { IsZoomed(self.h) != 0 };
-        self.c.told = access::listening().then(Vec::new); let (items, high) = page::draw(&mut self.c, &self.v); let most = (high - (r.bottom - self.c.px(60.0))).max(0);
+        self.c.told = access::listening().then(Vec::new); let page::Drawn { items, high, pic } = page::draw(&mut self.c, &self.v); self.pic = pic; let most = (high - (r.bottom - self.c.px(60.0))).max(0);
         self.v.most = most; self.items = items; if self.v.scroll > most { self.v.scroll = most; return self.paint(); }
         unsafe { let dc = GetDC(self.h); BitBlt(dc, 0, 0, self.c.w, self.c.h, self.c.dc, 0, 0, SRCCOPY); ReleaseDC(self.h, dc); let (c, v, i) = (&mut self.c, &self.v, &self.items); access::drawn(|| Some(page::tree(c, v, i))); }
     }
@@ -56,11 +56,19 @@ impl App {
         if !matches!(a, Act::Min | Act::Max | Act::Quit) { self.v.say.clear(); }
         match a {
             Act::Min => return Some(SC_MINIMIZE), Act::Max => return Some(if self.v.big { SC_RESTORE } else { SC_MAXIMIZE }), Act::Quit => return Some(SC_CLOSE),
-            Act::Page(p) => { self.v.page = p; self.v.scroll = 0; if p == Page::Past { self.v.past = record::past(); } }
-            Act::Open(i) => if !self.v.asking && self.v.lock.is_some() { let (_, c, m) = page::WAYS[i]; self.v.asking = true; self.v.say = "Say yes in Windows' question to open it.".into(); open(self.h, format!("open {} {}", match (c, m) { (true, true) => "both", (true, _) => "camera", _ => "microphone" }, self.v.set.times[i])); },
-            Act::Times(i) => { self.v.menu = Some(i); self.v.focus = Some(Act::Time(i, self.v.set.times[i])); }
-            Act::Time(i, m) => { self.v.set.times[i] = m; self.v.menu = None; self.v.focus = Some(Act::Times(i)); self.keep(); }
-            Act::Away => if let Some(i) = self.v.menu.take() { self.v.focus = Some(Act::Times(i)); },
+            Act::Page(p) => { self.v.page = p; self.v.scroll = 0; if p == Page::Past { self.v.past = record::past(); } if p != Page::Cam { self.due = None; self.v.live.count = None; } self.tend(); }
+            Act::Open(i) => if !self.v.asking && self.v.lock.is_some() { let (_, c, m) = page::WAYS[i]; self.v.asking = true; if self.v.page == Page::Cam && c { self.v.live.armed = true; self.v.live.fault = None; } self.v.say = "Say yes in Windows' question to open it.".into(); open(self.h, format!("open {} {}", match (c, m) { (true, true) => "both", (true, _) => "camera", _ => "microphone" }, self.v.set.times[i])); },
+            Act::Menu(m) => { self.v.menu = Some(m); self.v.focus = page::chosen(&self.v, m).or(Some(Act::Menu(m))); }
+            Act::Time(i, m) => { self.v.set.times[i] = m; self.picked(Menu::Times(i)); }
+            Act::Away => if let Some(m) = self.v.menu.take() { self.v.focus = Some(Act::Menu(m)); },
+            Act::Camera(n) => { if n != self.v.live.told.name { self.v.set.camera = n; self.v.set.size = Default::default(); self.other(); } self.picked(Menu::Camera); }
+            Act::Size(s) => { if s != self.v.live.told.size { self.v.set.size = s; self.other(); } self.picked(Menu::Size); }
+            Act::Png(p) => { self.v.set.png = p; self.picked(Menu::Kind); } Act::Timer(t) => { self.v.set.timer = t; self.picked(Menu::Timer); }
+            Act::Grid => { self.v.set.grid ^= true; self.keep(); } Act::Mirror => { self.v.set.mirror ^= true; self.keep(); } Act::Sound => { self.v.set.sound ^= true; self.keep(); }
+            Act::Mode(v) => if self.v.live.told.since.is_none() { self.v.live.video = v; self.due = None; self.v.live.count = None; },
+            Act::Live => { self.v.live.armed = true; self.v.live.fault = None; self.tend(); } Act::Dark => self.dark(),
+            Act::Shoot => self.shoot(),
+            Act::Folder => if let Some(d) = cam::folder() { let _ = std::fs::create_dir_all(&d); let (v, d) = (wide("open"), wide(&d.to_string_lossy())); unsafe { ShellExecuteW(self.h, v.as_ptr(), d.as_ptr(), null(), null(), SW_SHOWNORMAL); } },
             Act::Close(c, m) => close(c, m),
             Act::Know(p) => { if !self.v.set.knows(&p) { self.v.set.known.push(p); } self.keep(); }
             Act::Forget(p) => { self.v.set.known.retain(|k| *k != p); self.keep(); }
@@ -70,6 +78,51 @@ impl App {
         }
         self.again(); None
     }
+    /// Something was chosen from a list.
+    fn picked(&mut self, m: Menu) { self.v.menu = None; self.v.focus = Some(Act::Menu(m)); self.keep(); }
+
+    // ---- the camera ----
+    /// Starts it or lets go of it, whichever fits now. It runs only while somebody looks at it here, or while it records.
+    fn tend(&mut self) {
+        let seen = self.v.page == Page::Cam && unsafe { IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 }; let want = self.v.live.armed && self.v.can(0) && (seen || self.v.live.told.since.is_some()); self.v.live.on = want;
+        match &self.cam {
+            None if want => { let w = cam::Want { name: self.v.set.camera.clone(), size: self.v.set.size }; FRAME.store(false, SeqCst); self.ending = false; self.v.live.told.fault = None; self.cam = Some(Cam::start(w, || if !FRAME.swap(true, SeqCst) { post(WM_FRAME); })); }
+            Some(c) if !want && !self.ending => { c.end(); self.ending = true; self.v.live.told.frame = None; self.due = None; self.v.live.count = None; }
+            _ => {}
+        }
+    }
+    /// Another camera or size: this one lets go first, and then it begins again.
+    fn other(&mut self) { if let Some(c) = &self.cam { c.end(); self.ending = true; self.v.live.told.frame = None; self.due = None; self.v.live.count = None; } }
+    fn dark(&mut self) { self.v.live.armed = false; self.v.live.told.since = None; self.tend(); }
+    fn shoot(&mut self) {
+        let Some(c) = &self.cam else { return }; if self.ending || self.v.live.told.frame.is_none() { return; }
+        if self.v.live.told.since.is_some() { c.stop(); } else if self.due.take().is_some() { self.v.live.count = None; }
+        else if self.v.set.timer > 0 { self.due = Some(Instant::now() + Duration::from_secs(self.v.set.timer as u64)); self.v.live.count = Some(self.v.set.timer as u32); unsafe { SetTimer(self.h, 1, 100, None); } } else { self.take(); }
+    }
+    fn take(&mut self) {
+        let (Some(c), Some(d)) = (&self.cam, cam::folder()) else { return };
+        if self.v.live.video { c.record(cam::free(&d, "mp4"), self.v.set.sound && self.v.can(1)); } else { let png = self.v.set.png; c.photo(cam::free(&d, if png { "png" } else { "jpg" }), png); self.v.live.flash = true; self.flash = Some(Instant::now()); unsafe { SetTimer(self.h, 1, 100, None); } }
+    }
+    fn tick(&mut self) {
+        let now = Instant::now(); if self.flash.is_some_and(|f| now - f > Duration::from_millis(120)) { self.flash = None; self.v.live.flash = false; }
+        if let Some(d) = self.due { if now >= d { self.due = None; self.v.live.count = None; self.take(); self.again(); } else { self.v.live.count = Some((d - now).as_millis().div_ceil(1000) as u32); } }
+        if self.due.is_none() && self.flash.is_none() { unsafe { KillTimer(self.h, 1); } }
+    }
+    /// The camera said something.
+    fn frame(&mut self) {
+        FRAME.store(false, SeqCst); let Some(c) = &self.cam else { return }; let mut t = c.told(); let over = t.over; if self.ending { t.frame = None; } t.saved = t.saved.or(self.v.live.told.saved.take());
+        let l = &mut self.v.live; let what = |t: &cam::Told| (t.frame.is_some(), t.sizes.len(), t.size, t.since.is_some(), t.fault, t.saved.clone()); let old = (what(&l.told), l.fault); let first = old.0.5.is_none() && t.saved.is_some(); l.long = t.since.map(|s| s.elapsed().as_secs()); l.told = t;
+        if over { l.long = None; self.cam = None; if !std::mem::take(&mut self.ending) { self.v.live.armed = false; self.due = None; self.v.live.count = None; if self.v.can(0) { self.v.live.fault = self.v.live.told.fault; } } self.tend(); return self.again(); }
+        // Recorded while another page was open: it lets go as soon as that is over.
+        if old.0.3 && self.v.live.told.since.is_none() { self.tend(); }
+        // A picture alone is drawn alone: the rest of the page stays as it is.
+        let l = &self.v.live; if first || old != (what(&l.told), l.fault) || self.v.menu.is_some() { return self.again(); } let (Some(q), true) = (self.pic, l.told.frame.is_some() && self.v.page == Page::Cam) else { return };
+        let top = self.c.px(60.0); let was = self.c.clip(R::new(0, top, self.c.w, self.c.h - top)); page::picture(&mut self.c, &self.v, q); self.c.unclip(was); let b = q.and(R::new(0, top, self.c.w, self.c.h - top));
+        if b.w > 0 && b.h > 0 { unsafe { let dc = GetDC(self.h); BitBlt(dc, b.x, b.y, b.w, b.h, self.c.dc, b.x, b.y, SRCCOPY); ReleaseDC(self.h, dc); } }
+    }
+    /// The program ends, or Windows does: a recording is finished first.
+    fn let_go(&mut self) { if let Some(c) = self.cam.take() { c.end(); let t = Instant::now(); while !c.told().over && t.elapsed() < Duration::from_secs(8) { std::thread::sleep(Duration::from_millis(20)); } } }
+
     /// The next one for the keyboard.
     fn step(&mut self, back: bool) {
         self.v.keys = true; let all: Vec<&Item> = self.items.iter().filter(|i| !i.dead && i.act != Act::Away).collect(); if all.is_empty() { return; }
@@ -80,9 +133,11 @@ impl App {
     /// What the lock's answer can change on the page. The same again isn't drawn again.
     fn seen(&self) -> (String, [(bool, u32, u32); 2], usize, Option<sekisho::gate::Past>, String) { (page::state(&self.v).1, self.v.lock.unwrap_or_default().map(|s| (s.open, s.held, s.on)), self.v.past.len(), self.v.past.last().copied(), self.v.say.clone()) }
     fn heard(&mut self) {
-        let seen = self.seen(); let was = self.v.open(); let before = self.v.lock; let new = lock(&SAID).as_deref().and_then(page::stands);
+        let seen = self.seen(); let was = self.v.open(); let could = self.v.can(0); let before = self.v.lock; let new = lock(&SAID).as_deref().and_then(page::stands);
         // One answer that is late says nothing: it may just be switching. Three in a row do.
         self.missed = if new.is_some() { 0 } else { self.missed + 1 }; if new.is_some() || self.missed >= 3 || service::number().is_none() { self.v.lock = new; self.v.early = false; } let l = self.v.lock.unwrap_or_default();
+        // Closed again: nothing starts by itself when somebody opens it the next time.
+        let can = self.v.can(0); if could && !can { self.v.live.armed = false; } if !can { self.v.live.fault = None; } self.tend();
         who::LISTEN.store(self.v.lock.is_none() || l[1].open, SeqCst); let open = self.v.open();
         // Only at the moment it goes off: whoever comes later counts again.
         if before.is_none_or(|b| b[0].on > 0) && self.v.lock.is_some_and(|l| l[0].on == 0) && who::cut() { self.who(); }
@@ -90,7 +145,7 @@ impl App {
         if open && !was { self.warned = false; } if open != self.tray { self.sign(open); }
         if open {
             self.tip(); let left = l.iter().filter(|s| s.open).map(|s| s.left).min().unwrap_or(0); if left > 180 { self.warned = false; }
-            if left <= 120 && !self.warned && self.v.uses.iter().any(|u| u.to.is_none()) { self.warned = true; self.balloon("The gate closes in 2 minutes", "To go on, open it again in Sekisho. Nothing is cut off until then."); }
+            if left <= 120 && !self.warned && (self.cam.is_some() || self.v.uses.iter().any(|u| u.to.is_none())) { self.warned = true; self.balloon("The gate closes in 2 minutes", "To go on, open it again in Sekisho. Nothing is cut off until then."); }
         }
         if open { self.strict(); }
         // Only the corner was left of it, and that isn't needed any more.
@@ -153,24 +208,25 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             VK_ESCAPE => { a.act(Act::Away); } k => { let d = match k { VK_DOWN => a.c.px(60.0), VK_UP => -a.c.px(60.0), VK_NEXT => page, VK_PRIOR => -page, VK_HOME => -a.v.scroll, VK_END => a.v.most, _ => 0 }; if d != 0 && a.v.menu.is_none() { a.v.scroll = (a.v.scroll + d).clamp(0, a.v.most); a.again(); } }
         } None }).flatten(); if let Some(c) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
         access::WM_ACCESS => { let c = with(|a| match w {
-            access::LOOK => { a.c.told = Some(vec![]); let (i, _) = page::draw(&mut a.c, &a.v); a.items = i; let t = page::tree(&mut a.c, &a.v, &a.items); access::looked(Some(t)); None }
+            access::LOOK => { a.c.told = Some(vec![]); let d = page::draw(&mut a.c, &a.v); (a.items, a.pic) = (d.items, d.pic); let t = page::tree(&mut a.c, &a.v, &a.items); access::looked(Some(t)); None }
             access::PRESS | access::MORE => { let x = a.items.iter().find(|i| access::id(&i.act) == l as u64 && !i.dead).map(|i| i.act.clone()); x.and_then(|x| { a.v.focus = Some(x.clone()); a.act(x) }) }
             access::FOCUS => { if let Some(x) = a.items.iter().find(|i| access::id(&i.act) == l as u64).map(|i| i.act.clone()) { a.v.focus = Some(x); a.again(); } None } _ => None
         }); if c.is_none() { access::looked(None); } if let Some(Some(c)) = c { PostMessageW(h, WM_SYSCOMMAND, c as usize, 0); } return 0; }
-        WM_LOCK => { with(App::heard); return 0; } WM_WHO => { with(App::who); return 0; }
-        WM_ASKED => { with(|a| { a.v.asking = false; a.v.say = std::mem::take(&mut *lock(&ASKED)); a.again(); }); return 0; }
+        WM_LOCK => { with(App::heard); return 0; } WM_WHO => { with(App::who); return 0; } WM_FRAME => { if with(App::frame).is_none() { FRAME.store(false, SeqCst); } return 0; } WM_TIMER => { with(App::tick); return 0; }
+        WM_ASKED => { with(|a| { a.v.asking = false; a.v.say = std::mem::take(&mut *lock(&ASKED)); if !a.v.say.is_empty() && !a.v.can(0) { a.v.live.armed = false; } a.again(); }); return 0; }
         WM_SHOW => { show(h); return 0; }
+        WM_ENDSESSION if w != 0 => { with(App::let_go); }
         WM_TRAY => { if matches!(l as u32 & 0xffff, WM_LBUTTONUP | WM_RBUTTONUP | NIN_BALLOONUSERCLICK) { show(h); } return 0; }
         WM_ACTIVATE => { access::front(); }
         WM_SETTINGCHANGE => { with(|a| { a.look(); a.again(); }); }
         WM_ERASEBKGND => return 1,
         WM_PAINT => { let mut p = std::mem::zeroed(); BeginPaint(h, &mut p); with(App::paint); EndPaint(h, &p); return 0; }
-        WM_SIZE => { with(App::paint); return 0; }
+        WM_SIZE => { with(|a| { a.tend(); a.paint(); }); return 0; }
         WM_DPICHANGED => { with(|a| a.c.set_scale((w & 0xffff) as f32 / 96.0)); let r = &*(l as *const RECT); SetWindowPos(h, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE); return 0; }
         WM_GETMINMAXINFO => { let d = GetDpiForWindow(h) as i32; (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 760 * d / 96, y: 560 * d / 96 }; return 0; }
         // While it is open somebody has to keep an eye on it: then only the window goes, and the sign in the corner stays.
-        WM_CLOSE => { if w == 0 && with(|a| a.v.open()).unwrap_or(false) { ShowWindow(h, SW_HIDE); return 0; } DestroyWindow(h); return 0; }
-        WM_DESTROY => { access::close(h); with(|a| { if a.tray { a.sign(false); } let t = unix(); for u in &mut a.v.uses { u.to.get_or_insert(t); } store::save("used.txt", &store::lines(&a.v.uses)); }); PostQuitMessage(0); return 0; }
+        WM_CLOSE => { if w == 0 && with(|a| a.v.open()).unwrap_or(false) { ShowWindow(h, SW_HIDE); with(App::dark); return 0; } DestroyWindow(h); return 0; }
+        WM_DESTROY => { access::close(h); with(|a| { a.let_go(); if a.tray { a.sign(false); } let t = unix(); for u in &mut a.v.uses { u.to.get_or_insert(t); } store::save("used.txt", &store::lines(&a.v.uses)); }); PostQuitMessage(0); return 0; }
         _ => {}
     }
     DefWindowProcW(h, m, w, l)
@@ -183,9 +239,9 @@ fn main() { unsafe {
     let k = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: me, hIcon: big, hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: c.as_ptr(), hIconSm: small }; RegisterClassExW(&k);
     let mut s = RECT::default(); SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut s as *mut RECT as _, 0); let (sw, st) = (s.right - s.left, s.bottom - s.top);
     // In the middle, and never larger than the screen.
-    let (title, w, t) = (wide("Sekisho"), (1120 * d / 96).min(sw), (780 * d / 96).min(st)); let h = CreateWindowExW(0, c.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, s.left + (sw - w) / 2, s.top + (st - t) / 2, w, t, null_mut(), null_mut(), me, null()); if h.is_null() { return; }
+    let (title, w, t) = (wide("Sekisho"), (1280 * d / 96).min(sw), (800 * d / 96).min(st)); let h = CreateWindowExW(0, c.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, s.left + (sw - w) / 2, s.top + (st - t) / 2, w, t, null_mut(), null_mut(), me, null()); if h.is_null() { return; }
     WINDOW.store(h as isize, SeqCst); let mut v = View::new(here); v.set = store::Set::read(&store::load("settings.txt")); v.uses = store::uses(&store::load("used.txt")); v.past = record::past();
-    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0 }; a.look(); APP.with(|x| *x.borrow_mut() = Some(a));
+    let mut a = App { c: Canvas::new(GetDpiForWindow(h) as f32 / 96.0), v, items: vec![], h, tray: false, icon: small, warned: false, now: vec![], inside: false, missed: 0, minute: 0, cam: None, ending: false, pic: None, due: None, flash: None }; a.look(); APP.with(|x| *x.borrow_mut() = Some(a));
     // The shadow and the round corners stay Windows' own.
     let e = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 }; DwmExtendFrameIntoClientArea(h, &e); SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER); ShowWindow(h, SW_SHOW);
     keep_asking(); who::watch(|| post(WM_WHO));

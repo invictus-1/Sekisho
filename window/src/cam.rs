@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The camera itself: a live picture, photos, and video with sound. It runs in a thread of its own, only as long as
+//! somebody looks at it, and lets go of the camera when that ends. Nothing is written but what was asked for.
+use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicI64, Ordering::SeqCst}, mpsc::*, Arc, Mutex}, time::{Duration, Instant}};
+use windows::{core::*, Win32::{Foundation::{GENERIC_WRITE, RPC_E_CHANGED_MODE}, Graphics::Imaging::*, Media::MediaFoundation::*, System::Com::{StructuredStorage::PROPBAG2, *}}};
+
+/// A whole picture as the camera gives it: light for each point, colour for each four (NV12).
+#[derive(Clone)]
+pub struct Frame { pub w: usize, pub h: usize, pub b: Vec<u8>, /** Colours of high definition (BT.709), and light from 0 to 255 in place of 16 to 235. */ pub hd: bool, pub full: bool }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default, PartialOrd, Ord)]
+pub struct Size { pub w: u32, pub h: u32, pub fps: u32 }
+#[derive(Clone, Default)]
+pub struct Told {
+    pub frame: Option<Arc<Frame>>, /** Largest first. */ pub sizes: Vec<Size>, pub size: Size, pub names: Vec<String>, pub name: String,
+    pub since: Option<Instant>, /** It hears something, too. */ pub sound: bool, /** What was saved last, counted. */ pub saved: Option<(u32, PathBuf)>, /** Why it ended, or didn't save. */ pub fault: Option<&'static str>, pub over: bool,
+}
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Want { pub name: String, pub size: Size }
+enum Order { Photo { to: PathBuf, png: bool }, Record { to: PathBuf, sound: bool }, Stop, End }
+pub struct Cam { told: Arc<Mutex<Told>>, tx: Sender<Order> }
+impl Cam {
+    /// Calls with every new picture, and when something else is new.
+    pub fn start(want: Want, call: impl Fn() + Send + 'static) -> Cam {
+        let (tx, rx) = channel(); let told = Arc::new(Mutex::new(Told::default())); let t = told.clone();
+        std::thread::spawn(move || { let r = unsafe { run(&want, &rx, &t, &call) }; let mut o = lock(&t); o.over = true; o.frame = None; o.since = None; if let Err(e) = r { o.fault = Some(why(&e)); } drop(o); call(); });
+        Cam { told, tx }
+    }
+    pub fn told(&self) -> Told { lock(&self.told).clone() }
+    pub fn photo(&self, to: PathBuf, png: bool) { let _ = self.tx.send(Order::Photo { to, png }); }
+    pub fn record(&self, to: PathBuf, sound: bool) { let _ = self.tx.send(Order::Record { to, sound }); }
+    pub fn stop(&self) { let _ = self.tx.send(Order::Stop); }
+    /// Waits for nothing. What was recorded is finished first.
+    pub fn end(&self) { let _ = self.tx.send(Order::End); }
+}
+impl Drop for Cam { fn drop(&mut self) { self.end(); } }
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+const NO_CAMERA: HRESULT = HRESULT(0x80070490u32 as i32);
+fn why(e: &Error) -> &'static str { match e.code().0 as u32 {
+    0x80070490 => "There is no camera.", 0x80070005 => "Windows' own privacy settings keep the camera from Sekisho.", 0xc00d3ea2 | 0xc00d3e85 | 0x8007001f | 0x80070037 => "The camera went off.",
+    0xc00d3ea3 | 0xc00d3704 | 0x80070020 | 0x800700aa => "Another program holds the camera for itself.", 0x80070070 => "There is no room left on the drive.", _ => "The camera gave no picture." } }
+fn why_not(e: &Error) -> &'static str { match e.code().0 as u32 { 0x80070070 | 0x80070027 => "There is no room left on the drive.", 0x80070005 => "Windows doesn't let it save in that folder.", _ => "It couldn't be saved." } }
+type Saved = std::result::Result<PathBuf, &'static str>;
+
+// ---- colours ----
+/// One point as 0x00RRGGBB.
+#[inline] fn rgb(y: i32, u: i32, v: i32, hd: bool, full: bool) -> u32 {
+    let (k, off, rv, gu, gv, bu) = match (hd, full) { (true, false) => (1192, 16, 1836, 218, 546, 2163), (false, false) => (1192, 16, 1634, 401, 832, 2066), (true, true) => (1024, 0, 1613, 192, 479, 1900), (false, true) => (1024, 0, 1436, 352, 731, 1815) };
+    let (c, u, v) = ((y - off) * k + 512, u - 128, v - 128); let f = |x: i32| (x >> 10).clamp(0, 255) as u32; f(c + rv * v) << 16 | f(c - gu * u - gv * v) << 8 | f(c + bu * u)
+}
+impl Frame {
+    /// As large as it is shown. Four points are mixed for each, or a smaller picture would sparkle.
+    pub fn shown(&self, w: usize, h: usize, mirror: bool) -> Vec<u32> {
+        let mut out = vec![0u32; w * h]; if w == 0 || h == 0 || self.w < 2 || self.h < 2 { return out; }
+        let parts = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4); let rows = h.div_ceil(parts); let (yy, uv) = self.b.split_at(self.w * self.h);
+        // Where each column comes from: the two points, and how much of the second.
+        let cols: Vec<(usize, usize, i32)> = (0..w).map(|x| { let x = if mirror { w - 1 - x } else { x }; near(x, w, self.w) }).collect();
+        std::thread::scope(|s| for (n, part) in out.chunks_mut(rows * w).enumerate() { let cols = &cols; s.spawn(move || for (i, row) in part.chunks_mut(w).enumerate() {
+            let (a, b, t) = near(n * rows + i, h, self.h); let (ra, rb, c) = (&yy[a * self.w..][..self.w], &yy[b * self.w..][..self.w], &uv[(a / 2) * self.w..][..self.w]);
+            for (o, &(p, q, s)) in row.iter_mut().zip(cols) {
+                let up = ra[p] as i32 * (64 - s) + ra[q] as i32 * s; let dn = rb[p] as i32 * (64 - s) + rb[q] as i32 * s; let y = (up * (64 - t) + dn * t + 2048) >> 12; let k = p & !1; *o = 0xff00_0000 | rgb(y, c[k] as i32, c[k + 1] as i32, self.hd, self.full);
+            }
+        }); });
+        out
+    }
+    fn bgr(&self) -> Vec<u8> { let mut o = Vec::with_capacity(self.w * self.h * 3); let (yy, uv) = self.b.split_at(self.w * self.h); for y in 0..self.h { for x in 0..self.w { let c = (y / 2) * self.w + (x & !1); let p = rgb(yy[y * self.w + x] as i32, uv[c] as i32, uv[c + 1] as i32, self.hd, self.full); o.extend([p as u8, (p >> 8) as u8, (p >> 16) as u8]); } } o }
+}
+fn near(at: usize, of: usize, from: usize) -> (usize, usize, i32) { let p = ((at * 2 + 1) * from * 64 / (of * 2)).saturating_sub(32); let far = (from / of / 2).max(1); let a = (p / 64).min(from - 1); (a, (a + far).min(from - 1), if from / of >= 2 { 32 } else { (p % 64) as i32 }) }
+
+// ---- files ----
+/// Where pictures go. A folder that OneDrive carries to Microsoft is left out on purpose.
+pub fn folder() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DEFAULT}; let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    let p = unsafe { let p = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()?; let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); PathBuf::from(s?) };
+    let clouds: Vec<PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect(); Some(place(&p, &home, &clouds))
+}
+fn place(pictures: &Path, home: &Path, clouds: &[PathBuf]) -> PathBuf { let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase()); let p = low(pictures); if clouds.iter().any(|c| !c.as_os_str().is_empty() && p.starts_with(low(c))) || p.components().any(|c| c.as_os_str().to_string_lossy().starts_with("onedrive")) { home.join("Sekisho") } else { pictures.join("Sekisho") } }
+static GIVEN: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+/// A name by the time that isn't taken yet, and never the same twice: the one before may still be on its way to the drive.
+pub fn free(dir: &Path, ext: &str) -> PathBuf {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }; let n = format!("{}-{:02}-{:02} {:02}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let mut given = lock(&GIVEN); let p = (1..1000).map(|i| dir.join(if i == 1 { format!("{n}.{ext}") } else { format!("{n} ({i}).{ext}") })).find(|p| !given.contains(p) && !p.exists() && !unfinished(p).exists()).unwrap_or_else(|| dir.join(format!("{n} (more).{ext}"))); given.push(p.clone()); p
+}
+/// Under this name until it is whole.
+fn unfinished(p: &Path) -> PathBuf { p.with_file_name(format!("unfinished {}", p.file_name().unwrap_or_default().to_string_lossy())) }
+/// PNG or JPEG by Windows' own means. It says nothing in there about the place, the camera or the PC.
+pub fn save(f: &Frame, to: &Path, png: bool) -> Result<()> { unsafe {
+    let c = CoInitializeEx(None, COINIT_MULTITHREADED); if c.is_err() && c != RPC_E_CHANGED_MODE { return c.ok(); } if let Some(d) = to.parent() { std::fs::create_dir_all(d)?; } let part = unfinished(to);
+    let made = (|| -> Result<()> {
+        let i: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?; let s = i.CreateStream()?; s.InitializeFromFilename(&HSTRING::from(part.as_os_str()), GENERIC_WRITE.0)?;
+        let e = i.CreateEncoder(if png { &GUID_ContainerFormatPng } else { &GUID_ContainerFormatJpeg }, std::ptr::null())?; e.Initialize(&s, WICBitmapEncoderNoCache)?; let (mut o, mut b) = (None, None); e.CreateNewFrame(&mut o, &mut b)?; let o = o.ok_or(E_FAIL)?;
+        if !png { if let Some(b) = &b { let n = w!("ImageQuality"); let p = PROPBAG2 { pstrName: PWSTR(n.as_ptr() as _), ..Default::default() }; b.Write(1, &p, &windows::Win32::System::Variant::VARIANT::from(0.94f32))?; } }
+        o.Initialize(b.as_ref())?; o.SetSize(f.w as u32, f.h as u32)?; let mut k = GUID_WICPixelFormat24bppBGR; o.SetPixelFormat(&mut k)?; if k != GUID_WICPixelFormat24bppBGR { return Err(E_FAIL.into()); } o.WritePixels(f.h as u32, f.w as u32 * 3, &f.bgr())?; o.Commit()?; e.Commit()
+    })();
+    made.and_then(|_| Ok(std::fs::rename(&part, to)?)).inspect_err(|_| { let _ = std::fs::remove_file(&part); })
+} }
+const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
+
+// ---- the camera ----
+unsafe fn attrs() -> Result<IMFAttributes> { let mut a = None; MFCreateAttributes(&mut a, 4)?; a.ok_or(E_FAIL.into()) }
+#[cfg(not(any(test, feature = "made-up")))]
+unsafe fn found(name: &str) -> Result<(Vec<String>, String, IMFMediaSource)> {
+    let a = attrs()?; a.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?; let (mut l, mut c) = (std::ptr::null_mut(), 0); MFEnumDeviceSources(&a, &mut l, &mut c)?;
+    let all: Vec<IMFActivate> = (0..c as usize).filter_map(|i| std::ptr::read(l.add(i))).collect(); CoTaskMemFree(Some(l as _)); if all.is_empty() { return Err(NO_CAMERA.into()); }
+    let names: Vec<String> = all.iter().enumerate().map(|(i, d)| { let (mut p, mut n) = (PWSTR::null(), 0); if d.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut p, &mut n).is_err() { return format!("Camera {}", i + 1); } let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s }).collect();
+    // The one that was chosen, or the first that gives pictures in colour: some laptops have a second one for signing in.
+    let mut order: Vec<usize> = (0..all.len()).collect(); order.sort_by_key(|i| names[*i] != name); let mut last = Error::from(NO_CAMERA);
+    for i in order { match all[i].ActivateObject::<IMFMediaSource>() { Ok(s) => { if MFCreateSourceReaderFromMediaSource(&s, &keep()?).is_ok_and(|r| !kinds(&r).is_empty()) { return Ok((names.clone(), names[i].clone(), s)); } let _ = all[i].ShutdownObject(); } Err(e) => last = e } }
+    Err(last)
+}
+#[cfg(any(test, feature = "made-up"))]
+unsafe fn found(_: &str) -> Result<(Vec<String>, String, IMFMediaSource)> { Ok((vec!["Made-up camera".into(), "Another one".into()], "Made-up camera".into(), crate::made::source()?)) }
+#[cfg(not(any(test, feature = "made-up")))]
+/// A reader for a look only: it leaves the camera as it is.
+unsafe fn keep() -> Result<IMFAttributes> { let a = attrs()?; a.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1)?; Ok(a) }
+
+const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32; const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+/// What the camera offers, each size and speed once, and which of its kinds is the best way to it.
+unsafe fn kinds(r: &IMFSourceReader) -> Vec<(Size, u32)> {
+    let mut v: Vec<(Size, u32, u32)> = vec![];
+    for i in 0..400 { let Ok(t) = r.GetNativeMediaType(VIDEO, i) else { break };
+        let (Ok(k), Ok(s), Ok(f)) = (t.GetGUID(&MF_MT_SUBTYPE), t.GetUINT64(&MF_MT_FRAME_SIZE), t.GetUINT64(&MF_MT_FRAME_RATE)) else { continue };
+        // Plain ones first. Grey ones (for signing in) and depth are no pictures.
+        let rank = if k == MFVideoFormat_NV12 { 0 } else if k == MFVideoFormat_YUY2 || k == MFVideoFormat_UYVY { 1 } else if k == MFVideoFormat_MJPG { 2 } else if k == MFVideoFormat_RGB24 || k == MFVideoFormat_RGB32 || k == MFVideoFormat_I420 || k == MFVideoFormat_IYUV || k == MFVideoFormat_YV12 { 3 } else { continue };
+        let z = Size { w: (s >> 32) as u32, h: s as u32, fps: ((f >> 32) as f64 / (f as u32).max(1) as f64).round() as u32 }; if z.w < 64 || z.h < 64 || z.w > 16_384 || z.h > 16_384 || z.w % 2 != 0 || z.h % 2 != 0 || z.fps == 0 { continue; }
+        match v.iter_mut().find(|o| o.0 == z) { Some(o) => if rank < o.2 { (o.1, o.2) = (i, rank); }, None => v.push((z, i, rank)) }
+    }
+    v.sort_by_key(|o| std::cmp::Reverse((o.0.w * o.0.h, o.0.fps))); v.into_iter().map(|o| (o.0, o.1)).collect()
+}
+/// The one that was wanted; or as large as full HD, and not slower than a film.
+pub fn best(all: &[Size], want: Size) -> Option<Size> { if all.contains(&want) { return Some(want); } let key = |s: &Size| (s.fps >= 24, s.w * s.h, s.fps.min(30), std::cmp::Reverse(s.fps)); all.iter().filter(|s| s.w * s.h <= 1920 * 1200).max_by_key(|s| key(s)).or_else(|| all.iter().min_by_key(|s| s.w * s.h)).copied() }
+
+unsafe fn run(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn Fn()) -> Result<()> {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED); MFStartup(MF_VERSION, MFSTARTUP_FULL)?; let t = Instant::now();
+    // Just switched on, it takes a moment until Windows lists it.
+    let (names, name, src) = loop { match found(&want.name) { Ok(s) => break s, Err(e) => { if t.elapsed() > Duration::from_secs(6) { return Err(e); } if matches!(rx.recv_timeout(Duration::from_millis(300)), Ok(Order::End) | Err(RecvTimeoutError::Disconnected)) { return Ok(()); } } } };
+    let r = look(want, rx, told, call, names, name, &src); let _ = src.Shutdown(); r
+}
+unsafe fn look(want: &Want, rx: &Receiver<Order>, told: &Mutex<Told>, call: &dyn Fn(), names: Vec<String>, name: String, src: &IMFMediaSource) -> Result<()> {
+    let a = attrs()?; a.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?; a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?; let r = MFCreateSourceReaderFromMediaSource(src, &a)?;
+    let all = kinds(&r); let sizes: Vec<Size> = all.iter().map(|k| k.0).collect(); let size = best(&sizes, want.size).ok_or(E_FAIL)?; let at = all.iter().find(|k| k.0 == size).map_or(0, |k| k.1);
+    let _ = r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false); r.SetStreamSelection(VIDEO, true)?; let native = r.GetNativeMediaType(VIDEO, at)?; r.SetCurrentMediaType(VIDEO, None, &native)?;
+    let t = MFCreateMediaType()?; t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?; t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?; r.SetCurrentMediaType(VIDEO, None, &t)?;
+    let (w, h, hd, full) = shape(&r, native.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_MJPG)?;
+    { let mut o = lock(told); o.names = names; o.name = name; o.sizes = sizes; o.size = size; }
+    let (mut rec, mut photos, mut n): (Option<Rec>, Vec<(PathBuf, bool)>, u32) = (None, vec![], 0); let (done, saved) = channel::<Saved>();
+    let over = loop {
+        let (mut f, mut ts, mut s) = (0, 0, None); if let Err(e) = r.ReadSample(VIDEO, 0, None, Some(&mut f), Some(&mut ts), Some(&mut s)) { break Err(e); } if f & 3 != 0 { break Err(HRESULT(0xc00d3ea2u32 as i32).into()); }
+        let mut new = false;
+        if let Some(s) = s { let b = s.ConvertToContiguousBuffer()?; let (mut p, mut l) = (std::ptr::null_mut(), 0); b.Lock(&mut p, None, Some(&mut l))?;
+            let need = w * h * 3 / 2; let got = (l as usize >= need).then(|| std::slice::from_raw_parts(p, need).to_vec()); let _ = b.Unlock();
+            if let Some(b) = got { let f = Arc::new(Frame { w, h, b, hd, full }); if let Some(r) = &mut rec { if let Err(e) = r.frame(&f, ts) { lock(told).fault = Some(why_not(&e)); if let Some(r) = rec.take() { finish(r, &done); } lock(told).since = None; } }
+                for (to, png) in photos.drain(..) { let (f, done) = (f.clone(), done.clone()); std::thread::spawn(move || { let _ = done.send(save(&f, &to, png).map(|_| to).map_err(|e| why_not(&e))); }); } lock(told).frame = Some(f); new = true; }
+        }
+        loop { match rx.try_recv() {
+            Ok(Order::Photo { to, png }) => { lock(told).fault = None; photos.push((to, png)); }
+            Ok(Order::Record { to, sound }) => if rec.is_none() { match Rec::start(&to, w, h, size.fps, hd, full, sound) { Ok(r) => { let mut o = lock(told); o.since = Some(r.t0); o.sound = sound; o.fault = None; rec = Some(r); } Err(e) => lock(told).fault = Some(why_not(&e)) } },
+            Ok(Order::Stop) => if let Some(r) = rec.take() { lock(told).since = None; finish(r, &done); },
+            Ok(Order::End) | Err(TryRecvError::Disconnected) => { if let Some(r) = rec.take() { finish(r, &done); } drop(done); for s in saved.iter() { keep_saved(s, &mut n, told); } return Ok(()); }
+            Err(TryRecvError::Empty) => break,
+        } }
+        while let Ok(s) = saved.try_recv() { keep_saved(s, &mut n, told); new = true; } if new { call(); }
+    };
+    // The gate closed in the middle of it, or the camera was pulled out: what there is so far is kept.
+    if let Some(r) = rec.take() { finish(r, &done); } drop(done); for s in saved.iter() { keep_saved(s, &mut n, told); } over
+}
+fn keep_saved(s: Saved, n: &mut u32, told: &Mutex<Told>) { let mut o = lock(told); match s { Ok(p) => { *n += 1; o.saved = Some((*n, p)); } Err(e) => { o.fault.get_or_insert(e); } } }
+/// Writing the end takes a moment, and the live picture shouldn't stand still for it.
+fn finish(r: Rec, done: &Sender<Saved>) { let done = done.clone(); std::thread::spawn(move || { let _ = done.send(r.end().map_err(|e| why_not(&e))); }); }
+unsafe fn shape(r: &IMFSourceReader, jpeg: bool) -> Result<(usize, usize, bool, bool)> {
+    let t = r.GetCurrentMediaType(VIDEO)?; let s = t.GetUINT64(&MF_MT_FRAME_SIZE)?; let (w, h) = ((s >> 32) as usize, s as u32 as usize);
+    let hd = match t.GetUINT32(&MF_MT_YUV_MATRIX) { Ok(1) => true, Ok(2) => false, _ => !jpeg && h >= 720 }; Ok((w, h, hd, t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) == Ok(1)))
+}
+
+// ---- video with sound ----
+const RATE: i64 = 48_000;
+/// 100 nanoseconds, as Windows counts.
+fn ticks(d: Duration) -> i64 { (d.as_nanos() / 100) as i64 }
+struct Shared { w: IMFSinkWriter, stop: AtomicBool, /** How long the picture is so far. */ upto: AtomicI64 }
+// The sink writer may be used from several threads at once, Windows says so.
+unsafe impl Send for Shared {} unsafe impl Sync for Shared {}
+struct Rec { s: Arc<Shared>, t0: Instant, base: Option<i64>, step: i64, last: i64, n: u32, to: PathBuf, part: PathBuf, ear: Option<std::thread::JoinHandle<()>> }
+impl Rec {
+    unsafe fn start(to: &Path, w: usize, h: usize, fps: u32, hd: bool, full: bool, sound: bool) -> Result<Rec> {
+        if let Some(d) = to.parent() { std::fs::create_dir_all(d)?; } let part = unfinished(to); let a = attrs()?; a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?; a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        let s = MFCreateSinkWriterFromURL(&HSTRING::from(part.as_os_str()), None, &a)?; let video = |k: &GUID| -> Result<IMFMediaType> { let t = MFCreateMediaType()?; t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?; t.SetGUID(&MF_MT_SUBTYPE, k)?; t.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | h as u64)?; t.SetUINT64(&MF_MT_FRAME_RATE, (fps as u64) << 32 | 1)?; t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?; t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?; t.SetUINT32(&MF_MT_YUV_MATRIX, if hd { 1 } else { 2 })?; t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, if full { 1 } else { 2 })?; Ok(t) };
+        // About 12 million bits a second for full HD with 30 pictures.
+        let o = video(&MFVideoFormat_H264)?; o.SetUINT32(&MF_MT_AVG_BITRATE, ((w * h) as u64 * fps.min(60) as u64 / 5).clamp(1_500_000, 60_000_000) as u32)?; o.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?; let v = s.AddStream(&o)?; s.SetInputMediaType(v, &video(&MFVideoFormat_NV12)?, None)?;
+        let sound = if sound { let pcm = pcm()?; let o = MFCreateMediaType()?; o.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?; o.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?; for (k, n) in [(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16), (&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32), (&MF_MT_AUDIO_NUM_CHANNELS, 2), (&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)] { o.SetUINT32(k, n)?; } let a = s.AddStream(&o)?; s.SetInputMediaType(a, &pcm, None)?; Some(a) } else { None };
+        s.BeginWriting()?; let t0 = Instant::now(); let s = Arc::new(Shared { w: s, stop: AtomicBool::new(false), upto: AtomicI64::new(0) }); let ear = sound.map(|a| { let s = s.clone(); std::thread::spawn(move || unsafe { ear(&s, a, t0) }) });
+        Ok(Rec { s, t0, base: None, step: 10_000_000 / fps.max(1) as i64, last: -1, n: 0, to: to.into(), part, ear })
+    }
+    unsafe fn frame(&mut self, f: &Frame, ts: i64) -> Result<()> {
+        // The camera's own clock for the distances, ours for the beginning.
+        let base = *self.base.get_or_insert(ticks(self.t0.elapsed()) - ts); let at = (ts + base).max(self.last + 1).max(0); self.last = at;
+        self.s.w.WriteSample(0, &sample(&f.b, at, self.step)?)?; self.n += 1; self.s.upto.store(at + self.step, SeqCst); Ok(())
+    }
+    fn end(mut self) -> Result<PathBuf> {
+        self.s.stop.store(true, SeqCst); if let Some(e) = self.ear.take() { let _ = e.join(); }
+        let r = if self.n == 0 { Err(E_FAIL.into()) } else { unsafe { self.s.w.Finalize() } }; let Rec { s, part, to, .. } = self; drop(s);
+        // Not whole: nobody could open it.
+        match r { Ok(()) => { std::fs::rename(&part, &to)?; Ok(to) } Err(e) => { let _ = std::fs::remove_file(&part); Err(e) } }
+    }
+}
+unsafe fn sample(b: &[u8], at: i64, long: i64) -> Result<IMFSample> { let m = MFCreateMemoryBuffer(b.len() as u32)?; let mut p = std::ptr::null_mut(); m.Lock(&mut p, None, None)?; std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len()); m.Unlock()?; m.SetCurrentLength(b.len() as u32)?; let s = MFCreateSample()?; s.AddBuffer(&m)?; s.SetSampleTime(at)?; s.SetSampleDuration(long)?; Ok(s) }
+unsafe fn pcm() -> Result<IMFMediaType> { let t = MFCreateMediaType()?; t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?; t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?; for (k, n) in [(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16), (&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32), (&MF_MT_AUDIO_NUM_CHANNELS, 2), (&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4), (&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE as u32 * 4), (&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)] { t.SetUINT32(k, n)?; } Ok(t) }
+/// The sound beside the picture, without holes: where nothing came there is silence, or all that follows would be too early.
+struct Tape<'a> { s: &'a Shared, a: u32, /** Written so far, in samples. */ n: i64 }
+/// How many samples of silence belong before a piece that began at this time. Small shakes of the clock don't count.
+fn hole(written: i64, at: i64) -> i64 { let w = at * RATE / 10_000_000; if w - written > RATE / 25 { w - written } else { 0 } }
+impl Tape<'_> {
+    unsafe fn put(&mut self, b: &[u8]) { let long = (b.len() / 4) as i64; if long == 0 { return; } let t = |n: i64| n * 10_000_000 / RATE; if let Ok(s) = sample(b, t(self.n), t(long)) { let _ = self.s.w.WriteSample(self.a, &s); } self.n += long; }
+    unsafe fn still(&mut self, upto: i64) { let mut k = hole(self.n, upto); while k > 0 { let n = k.min(RATE / 10); self.put(&vec![0; n as usize * 4]); k -= n; } }
+}
+unsafe fn ear(s: &Shared, a: u32, t0: Instant) {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED); let mut t = Tape { s, a, n: 0 }; let _ = hear(&mut t, t0);
+    // No microphone, or it went off: silence, as long as the picture goes on.
+    while !s.stop.load(SeqCst) { t.still(ticks(t0.elapsed())); std::thread::sleep(Duration::from_millis(50)); } t.still(s.upto.load(SeqCst));
+}
+#[cfg(not(any(test, feature = "made-up")))]
+unsafe fn hear(t: &mut Tape, t0: Instant) -> Result<()> {
+    let a = attrs()?; a.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID)?; let src = MFCreateDeviceSource(&a)?;
+    let r = (|| -> Result<()> { let r = MFCreateSourceReaderFromMediaSource(&src, None)?; r.SetCurrentMediaType(AUDIO, None, &pcm()?)?; let mut base = None;
+        while !t.s.stop.load(SeqCst) { let (mut f, mut ts, mut s) = (0, 0, None); r.ReadSample(AUDIO, 0, None, Some(&mut f), Some(&mut ts), Some(&mut s))?; if f & 3 != 0 { return Err(E_FAIL.into()); }
+            if let Some(s) = s { let b = s.ConvertToContiguousBuffer()?; let (mut p, mut l) = (std::ptr::null_mut(), 0); b.Lock(&mut p, None, Some(&mut l))?; let v = std::slice::from_raw_parts(p, l as usize & !3).to_vec(); let _ = b.Unlock(); let long = v.len() as i64 / 4 * 10_000_000 / RATE;
+                let base = *base.get_or_insert(ticks(t0.elapsed()) - long - ts); t.still(ts + base); t.put(&v); } }
+        Ok(()) })(); let _ = src.Shutdown(); r
+}
+/// A tone, and a hole in the middle of it.
+#[cfg(any(test, feature = "made-up"))]
+unsafe fn hear(t: &mut Tape, t0: Instant) -> Result<()> { let mut n = 0i64; std::thread::sleep(Duration::from_millis(150)); while !t.s.stop.load(SeqCst) { std::thread::sleep(Duration::from_millis(10)); let b: Vec<u8> = (0..480).flat_map(|i| { let v = (((n + i) as f64 * 440.0 * std::f64::consts::TAU / RATE as f64).sin() * 6000.0) as i16; let [a, b] = v.to_le_bytes(); [a, b, a, b] }).collect(); n += 480; t.still(ticks(t0.elapsed()) - 100_000); t.put(&b); } Ok(()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*; use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    fn wait(c: &Cam, s: u64, f: impl Fn(&Told) -> bool) -> Told { let t = Instant::now(); loop { let o = c.told(); if f(&o) { return o; } assert!(t.elapsed().as_secs() < s, "nothing came: over {}, fault {:?}, {} sizes, saved {:?}", o.over, o.fault, o.sizes.len(), o.saved); std::thread::sleep(Duration::from_millis(10)); } }
+    fn dir(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("sekisho test {} {n}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); d }
+    /// Reads a video back: size, pictures, length of the picture and of the sound in ms, the loudest sound, and the longest silence in it.
+    unsafe fn back(p: &Path) -> (usize, usize, u32, i64, i64, i32, i64) {
+        let r = MFCreateSourceReaderFromURL(&HSTRING::from(p.as_os_str()), None).unwrap(); let t = MFCreateMediaType().unwrap(); t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap(); t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).unwrap(); r.SetCurrentMediaType(VIDEO, None, &t).unwrap(); let (w, h, ..) = shape(&r, false).unwrap(); let (mut n, mut v) = (0, 0);
+        loop { let (mut f, mut ts, mut s) = (0, 0, None); r.ReadSample(VIDEO, 0, None, Some(&mut f), Some(&mut ts), Some(&mut s)).unwrap(); if s.is_some() { n += 1; v = ts; } if f & 2 != 0 { break; } }
+        let (mut a, mut loud, mut quiet, mut most) = (0, 0, 0i64, 0i64);
+        if r.SetCurrentMediaType(AUDIO, None, &pcm().unwrap()).is_ok() { let z = PROPVARIANT::from(0i64); r.SetCurrentPosition(&GUID::zeroed(), &z).unwrap();
+            loop { let (mut f, mut ts, mut s) = (0, 0, None); r.ReadSample(AUDIO, 0, None, Some(&mut f), Some(&mut ts), Some(&mut s)).unwrap(); if let Some(s) = s { a = ts + s.GetSampleDuration().unwrap_or(0); let b = s.ConvertToContiguousBuffer().unwrap(); let (mut p, mut l) = (std::ptr::null_mut(), 0); b.Lock(&mut p, None, Some(&mut l)).unwrap(); for c in std::slice::from_raw_parts(p as *const i16, l as usize / 2).chunks(2) { let x = (c[0] as i32).abs(); loud = loud.max(x); if x < 40 { quiet += 1; most = most.max(quiet); } else { quiet = 0; } } b.Unlock().unwrap(); } if f & 2 != 0 { break; } } }
+        (w, h, n, v / 10_000, a / 10_000, loud, most * 1000 / RATE)
+    }
+
+    /// The whole way with a camera that exists only in here: it looks, takes two pictures, records with sound, and lets go.
+    #[test] fn looks_takes_and_records() {
+        let d = dir("whole"); let c = Cam::start(Want::default(), || {}); let t = wait(&c, 10, |t| t.frame.is_some()); assert_eq!((t.size, t.name.as_str(), t.names.len()), (Size { w: 1280, h: 720, fps: 30 }, "Made-up camera", 2)); assert_eq!(t.sizes.len(), 2);
+        for (i, png) in [(1, true), (2, false)] { let to = free(&d, if png { "png" } else { "jpg" }); c.photo(to.clone(), png); let t = wait(&c, 10, |t| t.saved.as_ref().is_some_and(|s| s.0 == i)); assert_eq!(t.saved.unwrap().1, to); let b = std::fs::read(&to).unwrap(); assert!(b.starts_with(if png { b"\x89PNG" } else { b"\xff\xd8\xff" })); for w in [&b"Exif"[..], b"tEXt", b"iTXt", b"tIME", b"http://"] { assert!(!b.windows(w.len()).any(|x| x == w), "the picture says more than it shows: {}", String::from_utf8_lossy(w)); } }
+        let to = free(&d, "mp4"); c.record(to.clone(), true); wait(&c, 10, |t| t.since.is_some()); std::thread::sleep(Duration::from_millis(2500)); c.stop(); let t = wait(&c, 15, |t| t.saved.as_ref().is_some_and(|s| s.0 == 3)); assert!(t.since.is_none() && t.fault.is_none()); assert_eq!(t.saved.unwrap().1, to);
+        let (w, h, n, v, a, loud, still) = unsafe { back(&to) }; assert_eq!((w, h), (1280, 720)); assert!(n >= 40, "{n} pictures"); assert!((2000..3600).contains(&v), "picture {v} ms"); assert!((v - a).abs() < 250, "picture {v} ms, sound {a} ms"); assert!(loud > 3000, "{loud}"); assert!((80..700).contains(&still), "silence at the beginning {still} ms");
+        // Ended in the middle of a recording: it is whole all the same.
+        let to = free(&d, "mp4"); c.record(to.clone(), false); wait(&c, 10, |t| t.since.is_some()); std::thread::sleep(Duration::from_millis(700)); c.end(); let t = wait(&c, 15, |t| t.over); assert_eq!(t.saved.unwrap(), (4, to.clone())); let b = unsafe { back(&to) }; assert!(b.2 > 5 && b.4 == 0, "{b:?}");
+        assert!(!std::fs::read_dir(&d).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().starts_with("unfinished"))); std::fs::remove_dir_all(&d).unwrap();
+    }
+    /// The gate closes while it records.
+    #[test] fn cut_off_it_keeps_what_there_is() {
+        let d = dir("cut"); let c = Cam::start(Want { name: String::new(), size: Size { w: 640, h: 360, fps: 30 } }, || {}); let t = wait(&c, 10, |t| t.frame.is_some()); assert_eq!(t.size.w, 640); let to = free(&d, "mp4"); c.record(to.clone(), false); wait(&c, 10, |t| t.since.is_some()); let t = wait(&c, 25, |t| t.over); assert_eq!(t.fault, Some("The camera went off.")); assert_eq!(t.saved.unwrap().1, to); assert!(unsafe { back(&to) }.2 > 5); std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test] fn a_drive_without_room_or_right() { let f = Frame { w: 2, h: 2, b: vec![128; 6], hd: true, full: true }; let d = dir("no"); let p = d.join("a file"); std::fs::write(&p, "x").unwrap(); assert!(save(&f, &p.join("x.png"), true).is_err()); std::fs::remove_dir_all(&d).unwrap(); }
+    #[test] fn colours() {
+        for hd in [true, false] { assert_eq!((rgb(16, 128, 128, hd, false), rgb(235, 128, 128, hd, false), rgb(0, 128, 128, hd, true), rgb(255, 128, 128, hd, true)), (0, 0xffffff, 0, 0xffffff)); }
+        let red = rgb(63, 102, 240, true, false); assert!(red >> 16 > 250 && red >> 8 & 255 < 6 && red & 255 < 6, "{red:06x}"); let red = rgb(81, 90, 240, false, false); assert!(red >> 16 > 250 && red >> 8 & 255 < 6 && red & 255 < 6, "{red:06x}");
+        // Left half black, right half white: shown smaller, larger, and mirrored.
+        let (w, h) = (64, 32); let mut b = vec![16u8; w * h]; for r in b.chunks_mut(w) { r[w / 2..].fill(235); } b.extend(vec![128; w * h / 2]); let f = Frame { w, h, b, hd: true, full: false }; for (x, y) in [(16, 8), (64, 32), (200, 100), (7, 3)] { let p = f.shown(x, y, false); assert_eq!((p.len(), p[0], p[x - 1]), (x * y, 0xff00_0000, 0xffff_ffff)); let p = f.shown(x, y, true); assert_eq!((p[0], p[x - 1]), (0xffff_ffff, 0xff00_0000)); } assert!(f.shown(0, 5, false).is_empty());
+    }
+    #[test] fn chooses_and_names() {
+        let s = |w, h, fps| Size { w, h, fps }; let all = [s(3840, 2160, 30), s(1920, 1080, 60), s(1920, 1080, 30), s(1920, 1080, 5), s(1280, 720, 30)]; assert_eq!(best(&all, Size::default()), Some(s(1920, 1080, 30))); assert_eq!(best(&all, s(3840, 2160, 30)), Some(s(3840, 2160, 30))); assert_eq!(best(&[s(1920, 1080, 5), s(1280, 720, 30)], Size::default()), Some(s(1280, 720, 30))); assert_eq!(best(&[s(4000, 3000, 10)], Size::default()), Some(s(4000, 3000, 10))); assert_eq!(best(&[], Size::default()), None);
+        assert_eq!((hole(0, 0), hole(0, 100_000), hole(0, 1_500_000), hole(48_000, 10_000_000), hole(50_000, 10_000_000)), (0, 0, 7200, 0, 0));
+        let p = |s: &str| PathBuf::from(s); assert_eq!(place(&p(r"C:\Users\A\Pictures"), &p(r"C:\Users\A"), &[p(r"C:\Users\A\OneDrive")]), p(r"C:\Users\A\Pictures\Sekisho")); assert_eq!(place(&p(r"C:\Users\A\onedrive\Pictures"), &p(r"C:\Users\A"), &[p(r"C:\Users\A\OneDrive")]), p(r"C:\Users\A\Sekisho")); assert_eq!(place(&p(r"C:\Users\A\OneDrive - Work\Bilder"), &p(r"C:\Users\A"), &[]), p(r"C:\Users\A\Sekisho"));
+        let d = dir("names"); let a = free(&d, "png"); std::fs::write(&a, "x").unwrap(); let b = free(&d, "png"); assert!(a != b && !b.exists()); assert!(free(&d, "png") != b); std::fs::remove_dir_all(&d).unwrap();
+    }
+}

@@ -6,6 +6,7 @@ try {
     $exe = "$root\target\release\sekisho.exe"; $bytes = [IO.File]::ReadAllBytes($exe)
     foreach ($text in [Text.Encoding]::UTF8.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)) {
         if ($text -match '(?i)vcruntime140|api-ms-win-crt') { throw 'It needs the Visual C++ runtime.' }
+        if ($text -match '(?i)made-up camera') { throw 'The made-up camera of the tests is in it.' }
         if ($text -match '(?i)users[\\/]+' + [regex]::Escape($env:USERNAME) -or $text -match '(?i)' + [regex]::Escape($suite) + '[\\/]') { throw 'It contains a path or the name of whoever built it.' }
     }
     "$exe $((Get-FileHash $exe).Hash)"

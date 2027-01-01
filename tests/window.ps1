@@ -17,7 +17,7 @@ function Shot($n) { $s = [Windows.Forms.SystemInformation]::VirtualScreen; $b = 
 
 "     window $((Get-FileHash "$C\sekisho.exe").Hash.Substring(0, 8)), gate $((Get-FileHash $G).Hash.Substring(0, 8))"
 # Without the gate it must not look safe.
-$p = Start-Process "$C\sekisho.exe" -PassThru; Check 'it opens' (Until 15 { (Win) -ne 0 }); Check 'without the gate it says that nothing is protected' (Until 12 { Says '*not protected*' }) ((All | % { $_.Current.Name }) -join ' | ')
+$p = Start-Process "$C\sekisho.exe" -PassThru; Check 'it opens' (Until 15 { (Win) -ne 0 }); Check 'the gate has its page' ((Until 8 { Says 'Gate' }) -and (Press 'Gate')); Check 'without the gate it says that nothing is protected' (Until 12 { Says '*not protected*' }) ((All | % { $_.Current.Name }) -join ' | ')
 Check 'and nothing can be opened' ((Says 'Open, Video call') -and -not (Press 'Open, Video call'))
 & $G install | Out-Null; Check 'the gate comes, and it says closed' (Until 10 { Says 'Both gates are closed' }); Check 'the camera really is off' (Off); Shot 'real closed'
 
@@ -27,6 +27,8 @@ $e = All; Check 'a screen reader finds the whole page' ($e.Count -gt 20 -and -no
 Check 'the list of times opens' (Press 'For 15 minutes, Camera only'); Check 'five minutes can be chosen' ((Until 5 { Says '5 minutes' }) -and (Press '5 minutes')); Check 'it is kept' ((Until 5 { Says 'For 5 minutes, Camera only' }) -and (Get-Content "$env:LOCALAPPDATA\Sekisho\settings.txt" -Raw) -match 'times=60,60,5')
 Check 'Open can be pressed' (Press 'Open, Camera only'); Check 'the camera is open' (Until 15 { Says 'Camera is open' }); Check 'really' (Until 5 { -not (Off) }); Check 'the microphone stays closed' ((& $G status) -join ' ' -match 'microphone closed'); Shot 'real open'
 Check 'the time left is said' (Says 'Camera is open, * minutes left')
+# The stand-in gives no pictures: the page has to say so and not wait for ever.
+Check 'the camera page waits for a hand' ((Press 'Camera') -and (Until 4 { Says 'The camera is open' }) -and (Press 'Turn on')); Check 'no picture: it says why' (Until 15 { (Says 'No picture') -and (Says 'Try again') }) ((All | % { $_.Current.Name }) -join ' | '); Shot 'real no picture'; $null = Press 'Gate'
 
 # Closed by its cross while open: it stays in the corner, and a second start brings it back.
 $null = [W]::PostMessage((Win), 0x10, 0, 0); Check 'with the gate open only the window goes' ((Win) -ne 0 -and (Until 5 { -not [W]::IsWindowVisible((Win)) }) -and -not $p.HasExited)
