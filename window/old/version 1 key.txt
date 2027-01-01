@@ -1,0 +1,8 @@
+# The key of the locked pictures of Sekisho, itself locked with your password and with your recovery key.
+# Without this file nobody can open them, you included. Keep it together with them, also in a backup.
+sekisho=1
+public=0306f0930bf0b8b0e89a106db56c2210aba14b96bfc8ada3ac7a86b3e921d87c7f
+turn=1
+password=64,1,1,ab5a58c580a2624bb1df1a937460d483,e1d80df814027d0325cd7feb,5e7b12200e4d290ad108c1d62f3d39163a175397b4cdee4c8e7afaaee133e0c309f28c4bce27b89bc5a09cba329b44d7
+recovery=64,1,1,7270762ac5a0aa398f8326c9e91bc2ad,e797106632567521c78a9deb,26ec4b38adfc9ba134ebfca6a0df2018557c5dae0f9bd3ce3beef42b3998d18ecf7fb693e50976e627682228baf7fcbe
+proof=15a52094f4fbc6bdba3e1931943f3e62dce09aa56166a84908d4f02bfe58e3f9

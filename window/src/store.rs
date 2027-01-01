@@ -11,8 +11,8 @@ pub enum Look { Dark, Light, Windows }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Set { pub look: Look, /** Close at once when a program joins that isn't known. */ pub strict: bool, pub times: [u16; 3], /** Their paths. */ pub known: Vec<String>,
     pub png: bool, /** Seconds. */ pub timer: u8, pub grid: bool, pub mirror: bool, pub sound: bool, /** Nothing: the first one. */ pub camera: String, pub size: Size,
-    /** Pictures in a burst. */ pub burst: u8, /** Seconds between two pictures of a time-lapse. */ pub every: u8, /** What has to be put back in a camera, by its name. */ pub owed: Vec<(String, Vec<Was>)> }
-impl Default for Set { fn default() -> Set { Set { look: Look::Dark, strict: false, times: [60, 60, 15], known: vec![], png: false, timer: 0, grid: false, mirror: true, sound: true, camera: String::new(), size: Size::default(), burst: 10, every: 2, owed: vec![] } } }
+    /** Pictures in a burst. */ pub burst: u8, /** Seconds between two pictures of a time-lapse. */ pub every: u8, /** What has to be put back in a camera, by its name. */ pub owed: Vec<(String, Vec<Was>)>, /** New pictures are locked, once there is a password. */ pub locked: bool }
+impl Default for Set { fn default() -> Set { Set { look: Look::Dark, strict: false, times: [60, 60, 15], known: vec![], png: false, timer: 0, grid: false, mirror: true, sound: true, camera: String::new(), size: Size::default(), burst: 10, every: 2, owed: vec![], locked: true } } }
 pub const TIMERS: [u8; 4] = [0, 3, 5, 10];
 pub const BURSTS: [u8; 4] = [5, 10, 20, 50];
 pub const EVERY: [u8; 6] = [1, 2, 5, 10, 30, 60];
@@ -25,6 +25,7 @@ impl Set {
             "times" => for (t, n) in o.times.iter_mut().zip(v.split(',')) { if let Some(n) = n.parse().ok().filter(|n| TIMES.contains(n)) { *t = n; } },
             "known" if !v.is_empty() && o.known.len() < 500 && !o.knows(v) => o.known.push(v.into()),
             "png" => o.png = v == "1", "grid" => o.grid = v == "1", "mirror" => o.mirror = v != "0", "sound" => o.sound = v != "0", "camera" => o.camera = v.into(),
+            "locked" => o.locked = v != "0",
             "timer" => if let Some(n) = v.parse().ok().filter(|n| TIMERS.contains(n)) { o.timer = n; },
             "burst" => if let Some(n) = v.parse().ok().filter(|n| BURSTS.contains(n)) { o.burst = n; }, "every" => if let Some(n) = v.parse().ok().filter(|n| EVERY.contains(n)) { o.every = n; },
             "owed" => if let Some((w, n)) = v.split_once('|') { let w = hand::read(w); if !w.is_empty() && o.owed.len() < 50 { o.owed.push((n.into(), w)); } },
@@ -33,7 +34,7 @@ impl Set {
         } }
         o
     }
-    pub fn write(&self) -> String { format!("look={}\nstrict={}\ntimes={}\npng={}\ntimer={}\ngrid={}\nmirror={}\nsound={}\ncamera={}\nsize={},{},{}\nburst={}\nevery={}\n{}{}", match self.look { Look::Dark => "dark", Look::Light => "light", Look::Windows => "windows" }, self.strict as u8, self.times.map(|t| t.to_string()).join(","), self.png as u8, self.timer, self.grid as u8, self.mirror as u8, self.sound as u8, self.camera.replace(['\r', '\n'], " "), self.size.w, self.size.h, self.size.fps, self.burst, self.every, self.owed.iter().map(|o| format!("owed={}|{}\n", hand::write(&o.1), o.0.replace(['\r', '\n'], " "))).collect::<String>(), self.known.iter().map(|k| format!("known={k}\n")).collect::<String>()) }
+    pub fn write(&self) -> String { format!("look={}\nstrict={}\ntimes={}\npng={}\ntimer={}\ngrid={}\nmirror={}\nsound={}\ncamera={}\nsize={},{},{}\nburst={}\nevery={}\nlocked={}\n{}{}", match self.look { Look::Dark => "dark", Look::Light => "light", Look::Windows => "windows" }, self.strict as u8, self.times.map(|t| t.to_string()).join(","), self.png as u8, self.timer, self.grid as u8, self.mirror as u8, self.sound as u8, self.camera.replace(['\r', '\n'], " "), self.size.w, self.size.h, self.size.fps, self.burst, self.every, self.locked as u8, self.owed.iter().map(|o| format!("owed={}|{}\n", hand::write(&o.1), o.0.replace(['\r', '\n'], " "))).collect::<String>(), self.known.iter().map(|k| format!("known={k}\n")).collect::<String>()) }
     pub fn knows(&self, path: &str) -> bool { self.known.iter().any(|k| k.to_lowercase() == path.to_lowercase()) }
 }
 
@@ -85,7 +86,7 @@ mod tests {
         join(&mut v, &[], 1); assert_eq!(v[2].to, Some(36));
     }
     #[test] fn comes_back_as_it_was() {
-        let s = Set { look: Look::Light, strict: true, times: [5, 720, 60], known: vec![r"C:\Program Files\A b\c=d.exe".into()], png: true, timer: 10, grid: true, mirror: false, sound: false, camera: "A = b".into(), size: Size { w: 1920, h: 1080, fps: 30 }, burst: 50, every: 60, owed: vec![("Cam | 2".into(), vec![(hand::Kind::Shutter, -6, true)])] }; assert_eq!(Set::read(&s.write()), s); assert_eq!(Set::read("rubbish\nlook=\ntimes=7,x\nknown=\ntimer=7\nsize=1,x\n"), Set::default());
+        let s = Set { look: Look::Light, strict: true, times: [5, 720, 60], known: vec![r"C:\Program Files\A b\c=d.exe".into()], png: true, timer: 10, grid: true, mirror: false, sound: false, camera: "A = b".into(), size: Size { w: 1920, h: 1080, fps: 30 }, burst: 50, every: 60, locked: false, owed: vec![("Cam | 2".into(), vec![(hand::Kind::Shutter, -6, true)])] }; assert_eq!(Set::read(&s.write()), s); assert_eq!(Set::read("rubbish\nlook=\ntimes=7,x\nknown=\ntimer=7\nsize=1,x\n"), Set::default());
         assert!(s.knows(r"c:\program files\a B\C=D.EXE"));
         let u = Use { path: r"C:\x.exe".into(), name: "An\te\nx".into(), camera: true, microphone: false, from: 5, to: Some(9) }; assert_eq!(uses(&lines(std::slice::from_ref(&u)))[0], Use { name: "An e x".into(), ..u.clone() });
         assert!(lines(&[Use { to: None, ..u.clone() }]).is_empty()); assert!(uses("1\t2\n\nx\ty\tc\ta\tb").is_empty()); assert_eq!(uses(&lines(&vec![u; 450])).len(), 400);

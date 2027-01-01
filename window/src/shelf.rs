@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The locked pictures: where they lie, which there are, and how one is shown or taken out.
+use crate::seal::{self, Front, Keep, Sealed, Secret, EXT, KEY}; use std::{fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}}; use zeroize::Zeroizing;
+use windows::{core::*, Win32::{Graphics::Imaging::*, System::Com::*}};
+
+/// One that could be opened. Newest first in every list.
+pub struct Shot { pub path: PathBuf, pub front: Front }
+/// Ready to be drawn, 0xffRRGGBB.
+pub struct Pic { pub w: i32, pub h: i32, pub px: Vec<u32> }
+pub fn dir(pictures: &Path) -> PathBuf { pictures.join("Locked") }
+/// The key lies beside the pictures, so that a copy of the folder is complete, and once more in the person's own folder.
+pub fn keep(pictures: &Path) -> Option<Keep> { Some(Keep { at: [dir(pictures).join(KEY), PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Sekisho").join(KEY)] }) }
+fn files(d: &Path) -> Vec<PathBuf> { fs::read_dir(d).map(|l| l.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == EXT) && !p.file_name().unwrap_or_default().to_string_lossy().starts_with("unfinished")).collect()).unwrap_or_default() }
+pub fn count(d: &Path) -> usize { files(d).len() }
+/// All that this key opens, and how many it doesn't.
+pub fn list(d: &Path, s: &Secret) -> (Vec<Shot>, usize) {
+    let (mut v, mut bad) = (vec![], 0); for path in files(d) { match Sealed::open(&path, s) { Ok((_, front)) => v.push(Shot { path, front }), Err(_) => bad += 1 } } v.sort_by(|a, b| (b.front.at, &b.front.name).cmp(&(a.front.at, &a.front.name))); (v, bad)
+}
+pub fn bytes(p: &Path, s: &Secret) -> io::Result<Zeroizing<Vec<u8>>> { let (mut f, _) = Sealed::open(p, s)?; let mut b = Zeroizing::new(Vec::with_capacity(f.len() as usize)); f.read_to_end(&mut b)?; Ok(b) }
+/// As large as fits into `w` and `h`.
+pub fn decode(b: &[u8], w: i32, h: i32) -> Result<Pic> { unsafe {
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); let i: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?; let s = i.CreateStream()?; s.InitializeFromMemory(b)?; let f = i.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+    let (mut a, mut c) = (0, 0); f.GetSize(&mut a, &mut c)?; if a == 0 || c == 0 || w < 1 || h < 1 { return Err(HRESULT(0x80004005u32 as i32).into()); } let k = (w as f64 / a as f64).min(h as f64 / c as f64); let (w, h) = (((a as f64 * k) as i32).clamp(1, w), ((c as f64 * k) as i32).clamp(1, h));
+    let z = i.CreateBitmapScaler()?; z.Initialize(&f, w as u32, h as u32, WICBitmapInterpolationModeFant)?; let o = i.CreateFormatConverter()?; o.Initialize(&z, &GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+    let mut raw = vec![0u8; (w * h * 4) as usize]; o.CopyPixels(std::ptr::null(), w as u32 * 4, &mut raw)?; Ok(Pic { w, h, px: raw.chunks_exact(4).map(|p| 0xff00_0000 | (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32).collect() })
+} }
+/// An ordinary copy, readable by everybody, in the ordinary folder. Never over another file.
+pub fn out(s: &Shot, k: &Secret, to: &Path) -> std::result::Result<PathBuf, String> {
+    let no = |e: io::Error| match e.raw_os_error() { Some(112 | 39) => "There is no room left on the drive.".into(), _ if e.kind() == io::ErrorKind::InvalidData => "It was damaged or changed.".into(), _ => format!("It couldn't be copied: {e}") }; fs::create_dir_all(to).map_err(no)?; let (mut f, _) = Sealed::open(&s.path, k).map_err(no)?;
+    // The name comes out of a file: nothing in it may lead to another folder.
+    let n: String = s.front.name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect(); let n = Path::new(if n.trim_matches(['.', ' ']).is_empty() { "Picture" } else { &n }).to_path_buf(); let (stem, ext) = (n.file_stem().unwrap_or_default().to_string_lossy().to_string(), n.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default());
+    for i in 1..1000 { let p = to.join(if i == 1 { format!("{stem}{ext}") } else { format!("{stem} ({i}){ext}") }); let mut o = match fs::OpenOptions::new().write(true).create_new(true).open(&p) { Ok(o) => o, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(no(e)) }; return match io::copy(&mut f, &mut o).and_then(|_| o.sync_all()) { Ok(()) => Ok(p), Err(e) => { drop(o); let _ = fs::remove_file(&p); Err(no(e)) } }; } Err("It couldn't be copied.".into())
+}
+/// Into Windows' Recycle Bin, still locked. Where there is none, Windows asks first.
+pub fn bin(p: &Path) -> bool { use windows_sys::Win32::UI::Shell::*; let w: Vec<u16> = sekisho::win::wide(&p.to_string_lossy()).into_iter().chain([0]).collect(); let gone = unsafe { let mut o: SHFILEOPSTRUCTW = std::mem::zeroed(); o.wFunc = FO_DELETE; o.pFrom = w.as_ptr(); o.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING) as u16; SHFileOperationW(&mut o) == 0 && o.fAnyOperationsAborted == 0 }; gone && !p.exists() }
+/// For the part that plays it.
+pub fn stream(p: &Path, s: &Secret) -> io::Result<Arc<Mutex<Sealed>>> { Ok(Arc::new(Mutex::new(Sealed::open(p, s)?.0))) }
+/// A password, a recovery key, and both files with it: nothing is written yet.
+pub fn fresh(old: Option<(&seal::KeyFile, &Arc<Secret>)>, password: &str) -> seal::Res<(seal::KeyFile, Arc<Secret>, Zeroizing<String>)> { let s = match old { Some((_, s)) => s.clone(), None => Arc::new(Secret::new()?) }; let r = seal::recovery()?; Ok((seal::KeyFile::new(&s, password, &r, old.map(|o| o.0))?, s, r)) }
+
+#[cfg(test)]
+mod tests {
+    use super::*; use std::io::Write;
+    fn put(d: &Path, s: &Secret, name: &str, at: u64, b: &[u8]) { let mut f = Sealed::new(&d.join(seal::name().unwrap()), &s.public()).unwrap(); f.write_all(b).unwrap(); f.finish(&Front { name: name.into(), at, ..Front::default() }).unwrap(); }
+    #[test] fn finds_shows_and_takes_out() {
+        let d = seal::tests::dir("shelf"); let l = dir(&d); fs::create_dir_all(&l).unwrap(); let s = Secret::new().unwrap(); let px: Vec<u8> = (0..64 * 32).flat_map(|i| if i % 64 < 32 { [200, 30, 30] } else { [20, 20, 220] }).collect(); let b = crate::cam::encode(64, 32, &px, true, 1.0).unwrap();
+        put(&l, &s, "old.png", 5, &b); put(&l, &s, "new.png", 9, &b); put(&l, &s, r"..\..\bad:name.png", 7, &b); put(&l, &Secret::new().unwrap(), "theirs", 8, &b); fs::write(l.join(format!("unfinished x.{EXT}")), "x").unwrap(); fs::write(l.join(KEY), "x").unwrap();
+        let (v, bad) = list(&l, &s); assert_eq!((v.iter().map(|s| s.front.at).collect::<Vec<_>>(), bad, count(&l)), (vec![9, 7, 5], 1, 4)); let b = bytes(&v[0].path, &s).unwrap(); let p = decode(&b, 32, 100).unwrap(); assert_eq!((p.w, p.h), (32, 16)); assert!(p.px[0] & 0xff > 150 && p.px[31] >> 16 & 0xff > 150, "{:x} {:x}", p.px[0], p.px[31]); assert!(decode(b"rubbish", 9, 9).is_err());
+        let a = out(&v[0], &s, &d).unwrap(); assert_eq!((a.clone(), fs::read(&a).unwrap() == *b), (d.join("new.png"), true)); assert_eq!(out(&v[0], &s, &d).unwrap(), d.join("new (2).png")); let c = out(&v[1], &s, &d).unwrap(); assert_eq!(c.parent().unwrap(), d); fs::remove_dir_all(&d).unwrap();
+    }
+}

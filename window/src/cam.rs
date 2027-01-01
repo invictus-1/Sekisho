@@ -45,6 +45,8 @@ impl Cam {
     pub fn lapse(&self, to: impl Into<To>, every: Duration) { self.anew(); let _ = self.tx.send(Order::Lapse { to: to.into(), every }); }
     pub fn set(&self, k: Kind, v: Option<i32>) { if let Some(o) = lock(&self.told).knobs.iter_mut().find(|o| o.kind == k) { o.auto = v.is_none(); if let Some(v) = v { o.now = v; } } let _ = self.tx.send(Order::Set(k, v)); }
     fn anew(&self) { let mut o = lock(&self.told); if o.since.is_none() { o.taken = 0; } }
+    /// Said where it says why something wasn't saved.
+    pub fn refuse(&self, why: &'static str) { lock(&self.told).fault = Some(why); }
     pub fn stop(&self) { let _ = self.tx.send(Order::Stop); }
     /// Waits for nothing. What was recorded is finished first.
     pub fn end(&self) { let _ = self.tx.send(Order::End); }
@@ -329,6 +331,8 @@ mod tests {
         let to = free(&d, "mp4"); c.record(to.clone(), false); wait(&c, 10, |t| t.since.is_some()); std::thread::sleep(Duration::from_millis(700)); c.end(); let t = wait(&c, 15, |t| t.over); assert_eq!(t.saved.unwrap(), (4, to.clone())); let b = unsafe { back(&to) }; assert!(b.2 > 5 && b.4 == 0, "{b:?}");
         assert!(!std::fs::read_dir(&d).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().starts_with("unfinished"))); std::fs::remove_dir_all(&d).unwrap();
     }
+    /// How long it takes until a recording begins, locked and not.   cargo test --release begins -- --ignored --nocapture
+    #[test] #[ignore] fn begins() { let d = dir("begins"); let c = Cam::start(Want::default(), || {}); wait(&c, 10, |t| t.frame.is_some()); let key = Some(seal::Secret::new().unwrap().public()); for key in [None, key, None, key] { let t = Instant::now(); c.record(To { path: free(&d, "mp4"), key }, true); wait(&c, 10, |t| t.since.is_some()); println!("{} {:?}", if key.is_some() { "locked" } else { "ordinary" }, t.elapsed()); std::thread::sleep(Duration::from_millis(500)); let n = c.told().saved.map_or(0, |s| s.0); c.stop(); wait(&c, 10, |t| t.saved.as_ref().is_some_and(|s| s.0 > n)); } c.end(); wait(&c, 10, |t| t.over); std::fs::remove_dir_all(&d).unwrap(); }
     /// Locked from the first byte on: a photo, a burst, a video with sound. Without the key there is nothing to be seen on the drive, with it all is there.
     #[test] fn locked_at_once() {
         let d = dir("locked"); let s = seal::Secret::new().unwrap(); let key = Some(s.public()); let c = Cam::start(Want::default(), || {}); wait(&c, 10, |t| t.frame.is_some()); let to = |p: PathBuf| To { path: p, key };

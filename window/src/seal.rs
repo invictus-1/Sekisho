@@ -185,6 +185,12 @@ pub mod tests {
         let mut b = raw.clone(); let (x, y) = (64 + SLOT as usize, 64 + 2 * SLOT as usize); let one = b[x..y].to_vec(); b.copy_within(y..y + SLOT as usize, x); b[y..y + SLOT as usize].copy_from_slice(&one); std::fs::write(&p, &b).unwrap(); assert!(Sealed::open(&p, &s).unwrap().0.read_to_end(&mut vec![]).is_err()); std::fs::write(&p, &raw[..raw.len() - SLOT as usize]).unwrap(); assert!(Sealed::open(&p, &s).is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
+    /// Made on the day the format was made (1 January 2027). If this fails, pictures that people have can't be opened any more.
+    #[test] fn an_old_one_still_opens() {
+        let k = KeyFile::read(&std::fs::read_to_string("old/version 1 key.txt").unwrap()).unwrap(); for w in ["made up for good", "made0p7xtestk3y9w0rdqz42"] { let s = k.open(w).unwrap().unwrap(); assert!(k.proven(&s)); let (mut f, t) = Sealed::open(Path::new("old/version 1.sekisho"), &s).unwrap(); assert_eq!((t, f.len()), (front(), 70_000)); let mut o = vec![]; f.read_to_end(&mut o).unwrap(); assert!(o.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8)); }
+    }
+    /// It made the one above, once. It never writes over it.
+    #[test] #[ignore] fn make_an_old_one() { std::fs::create_dir_all("old").unwrap(); let s = Secret::new().unwrap(); let mut f = Sealed::new(Path::new("old/version 1.sekisho"), &s.public()).unwrap(); std::fs::write("old/version 1 key.txt", KeyFile::new(&s, "made up for good", "MADE-0P7X-TEST-K3Y9-W0RD-QZ42", None).unwrap().text()).unwrap(); f.write_all(&(0..70_000).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap(); f.finish(&front()).unwrap(); }
     /// Written here and there as Windows writes a video, against an ordinary piece of memory.
     #[test] fn like_an_ordinary_file() {
         let d = dir("like"); let s = Secret::new().unwrap(); let p = d.join("a"); let mut f = Sealed::new(&p, &s.public()).unwrap(); let mut m: Vec<u8> = vec![]; let mut r = 0x1234_5678_9abc_def1;
