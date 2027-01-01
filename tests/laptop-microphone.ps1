@@ -2,6 +2,7 @@
 # Only after the owner's yes. Counts pieces of sound, keeps none, plays none. Touches one microphone, no camera, no privacy setting.
 # probe.exe (tests/camera) lies beside this file. Needs administrator rights. Plain letters only: PowerShell 5.1 reads it.
 # -Cut tries the stronger way: Windows refuses to switch off a microphone in use, so its sound service stops for a moment.
+# The refused call is not made first there: it leaves 'restart needed' behind, and that alone could make the next one fail.
 param([Parameter(Mandatory)][string]$Name, [switch]$Cut)
 $P = "$PSScriptRoot\probe.exe"; $task = 'Sekisho trial - microphone back on'
 function ends { Get-PnpDevice -Class AudioEndpoint -PresentOnly -EA 0 }
@@ -35,22 +36,21 @@ try {
   }
   "-- 2 switched off while a program is listening"
   # The way back does not depend on this script or on the connection: Windows does it by itself in 4 minutes, and at a start.
+  # Only the sound services that ran are started again.
+  $ran = @('Audiosrv') + @((Get-Service Audiosrv).DependentServices | ? { $_.Status -eq 'Running' } | % { $_.Name })
   $t = (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(4)), (New-ScheduledTaskTrigger -AtStartup)
-  Register-ScheduledTask -TaskName $task -Trigger $t -User 'SYSTEM' -RunLevel Highest -Force -EA Stop -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -Command `"Start-Service Audiosrv; Enable-PnpDevice -InstanceId '$id' -Confirm:`$false`"") -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable) | Out-Null
+  Register-ScheduledTask -TaskName $task -Trigger $t -User 'SYSTEM' -RunLevel Highest -Force -EA Stop -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -Command `"Start-Service $($ran -join ','); Enable-PnpDevice -InstanceId '$id' -Confirm:`$false`"") -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable) | Out-Null
   if($Cut){
     "   nobody listening:"; $off = $true; "  $(switch-off), state $(state)"; now 1 'off'; "  other sound: $(speakers)"
     Enable-PnpDevice -InstanceId $id -Confirm:$false -EA Stop; Start-Sleep 2; "  on again: $(back)"; if(-not (back)){ throw 'it did not come back at once' }
     "   somebody listening:"
   }
   $a = listen 8 'listening' 'first.txt'; Start-Sleep 3
-  $off = $true; $c = [Diagnostics.Stopwatch]::StartNew(); "  $(switch-off), state $(state), marked $(marked)"
-  if($Cut -and (state) -eq 'OK'){
-    # Only what ran is started again. 'finally' starts it too, should anything fail here.
-    $ran = @('Audiosrv') + @((Get-Service Audiosrv).DependentServices | ? { $_.Status -eq 'Running' } | % { $_.Name })
-    $c.Restart(); Stop-Service Audiosrv -Force -EA Stop; "  sound service stopped after $($c.ElapsedMilliseconds) ms"
-    "  $(switch-off), state $(state)"
-    $ran | % { Start-Service $_ -EA Stop }; "  sound back after $($c.ElapsedMilliseconds) ms: $($ran -join ', ')"
-  }
+  $off = $true; $c = [Diagnostics.Stopwatch]::StartNew()
+  # 'finally' starts the sound services too, should anything fail here.
+  if($Cut){ Stop-Service Audiosrv -Force -EA Stop; "  sound service stopped after $($c.ElapsedMilliseconds) ms" }
+  "  $(switch-off), state $(state), marked $(marked)"
+  if($Cut){ $ran | % { Start-Service $_ -EA Stop }; "  sound back after $($c.ElapsedMilliseconds) ms: $($ran -join ', ')" }
   end-probe $a 15000 'first.txt'
   "-- 3 while it is off"; now 1 'off'; "  other sound: $(speakers)"
 } catch { "FAULT: $_" } finally {
